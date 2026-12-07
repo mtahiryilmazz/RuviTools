@@ -2140,7 +2140,7 @@
         showStatus('✕ ' + (job.error || t('statusError')));
       } else {
         const pct = Math.max(0, Math.min(100, Math.round(Number(job.percent) || 0)));
-        showStatus(pct + '% · ' + (job.status || t('statusDownloading')));
+        showStatus(pct + '%');
       }
     });
   }
