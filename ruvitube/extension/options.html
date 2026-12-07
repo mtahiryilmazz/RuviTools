@@ -82,6 +82,47 @@
     .setup-primary { background: #ff4d1a; border-color: #ff4d1a; color: #fff; font-weight: 600; }
     .setup-primary:hover { background: #e03e10; }
     #setupStatus { font-size: 12px; color: var(--muted); }
+    .log-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+    .log-section-head h2 { margin: 0; }
+    .log-actions { display: flex; gap: 8px; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .log-layout { display: grid; grid-template-columns: 240px 1fr; gap: 12px; min-height: 260px; }
+    @media (max-width: 680px) { .log-layout { grid-template-columns: 1fr; } }
+    .job-history-list {
+      display: flex; flex-direction: column; gap: 6px;
+      max-height: 360px; overflow-y: auto;
+    }
+    .job-history-item {
+      text-align: left; width: 100%;
+      background: #0d1117; border: 1px solid var(--line); border-radius: 8px;
+      padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 4px;
+    }
+    .job-history-item:hover { background: #1c2128; }
+    .job-history-item.active { border-color: var(--accent); background: rgba(47, 129, 247, 0.12); }
+    .job-history-title { font-size: 12.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .job-history-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+    .badge { padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 600; background: #21262d; color: var(--text); }
+    .badge.ok { background: rgba(63, 185, 80, 0.16); color: #3fb950; }
+    .badge.err { background: rgba(248, 81, 73, 0.16); color: #f85149; }
+    .badge.run { background: rgba(47, 129, 247, 0.16); color: #58a6ff; }
+    .job-log-detail {
+      background: #0d1117; border: 1px solid var(--line); border-radius: 8px;
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+      max-height: 360px; overflow: hidden;
+    }
+    .job-detail-head { font-size: 12px; color: var(--muted); border-bottom: 1px solid #21262d; padding-bottom: 6px; word-break: break-all; }
+    .job-detail-head strong { display: block; color: var(--text); font-size: 13px; margin-bottom: 2px; }
+    .job-detail-entries {
+      overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 4px;
+      font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    .log-entry { display: grid; grid-template-columns: 58px 86px 1fr; gap: 8px; word-break: break-word; }
+    .log-entry-time { color: var(--muted); }
+    .log-entry-stage { color: #58a6ff; }
+    .log-entry.warn .log-entry-text { color: #d29922; }
+    .log-entry.error .log-entry-text { color: #f85149; }
+    .log-entry.ok .log-entry-text { color: #3fb950; }
+    .log-empty { color: var(--muted); font-size: 12.5px; padding: 12px 4px; }
   </style>
 </head>
 <body>
@@ -94,7 +135,7 @@
 
     <section id="setupBanner" class="setup-banner" hidden>
       <h2>RuviTube Motoru Kurulmamış</h2>
-      <p>Tek tıkla All-in-One kurulum dosyasını indirip çalıştırın; Saf Rust motoru (NativeHost, ruvid, ruvic) ve tarayıcı bağlantısı otomatik kurulur.</p>
+      <p>Tek tıkla All-in-One kurulum dosyasını indirip çalıştırın; Saf Rust motoru (ruvihost, ruvid, ruvic) ve tarayıcı bağlantısı otomatik kurulur.</p>
       <div class="setup-actions">
         <button type="button" id="btnInstallHost" class="setup-primary">⬇ All-in-One Kurulumu İndir</button>
         <button type="button" id="btnRecheckHost">Yenile</button>
@@ -176,6 +217,24 @@
       <div class="row">
         <div class="label"><span data-i18n="optRememberClip">Son kullanılan kesit süresini hatırla</span></div>
         <label class="switch"><input type="checkbox" id="rememberClip"><span class="track"></span></label>
+      </div>
+    </section>
+
+    <section id="jobLogsSection">
+      <div class="log-section-head">
+        <h2>İndirme Günlükleri (Son 10 Dosya)</h2>
+        <div class="log-actions">
+          <button type="button" id="btnCopyJobLog" class="btn-sm">Günlüğü Kopyala</button>
+          <button type="button" id="btnClearJobLogs" class="btn-sm">Geçmişi Temizle</button>
+        </div>
+      </div>
+      <div class="log-layout">
+        <div id="jobHistoryList" class="job-history-list">
+          <div class="log-empty">Henüz indirme kaydı yok.</div>
+        </div>
+        <div id="jobLogDetail" class="job-log-detail">
+          <div class="log-empty">Detaylarını görmek için soldan bir dosya seçin.</div>
+        </div>
       </div>
     </section>
 

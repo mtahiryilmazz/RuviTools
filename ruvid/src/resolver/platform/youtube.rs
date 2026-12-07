@@ -111,15 +111,35 @@ pub async fn resolve_youtube_from_html_for_spec(
         .unwrap_or_else(|_| final_url.clone());
 
         if let Ok(api_url) = innertube_base.join("/youtubei/v1/player?prettyPrint=false") {
-            let profiles = [
-                InnertubeClient::AndroidVr,
+            let is_loopback = final_url.host_str().is_some_and(|h| {
+                h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+            });
+            let probe_loopback = std::env::var("RUVID_PROBE_LOOPBACK").as_deref() == Ok("1");
+            static LAST_WORKING_CLIENT: std::sync::Mutex<Option<InnertubeClient>> =
+                std::sync::Mutex::new(None);
+
+            let base_order = [
                 InnertubeClient::Ios,
                 InnertubeClient::Android,
-                InnertubeClient::WebEmbedded,
+                InnertubeClient::AndroidVr,
                 InnertubeClient::TvHtml5,
+                InnertubeClient::WebEmbedded,
             ];
+            let mut ordered_profiles: Vec<InnertubeClient> = Vec::with_capacity(base_order.len());
+            if !is_loopback
+                && let Ok(guard) = LAST_WORKING_CLIENT.lock()
+                && let Some(cached) = *guard
+            {
+                ordered_profiles.push(cached);
+            }
+            for p in base_order {
+                if !ordered_profiles.contains(&p) {
+                    ordered_profiles.push(p);
+                }
+            }
+
             let mut playable_sources: Vec<(InnertubeClient, MediaSource)> = Vec::new();
-            for profile in profiles {
+            for profile in ordered_profiles {
                 // Never send desktop web visitor_data to mobile/VR/TV Innertube clients,
                 // as mismatched visitorData triggers Google HTTP 403 on googlevideo.com.
                 match query_innertube_player(ctx, &api_url, &video_id, None, profile).await {
@@ -142,6 +162,42 @@ pub async fn resolve_youtube_from_html_for_spec(
                                     None,
                                 );
                                 playable_sources.push((profile, source));
+                                if playable_sources.len() > skip_profiles {
+                                    let (_, ref src) = playable_sources[playable_sources.len() - 1];
+                                    ctx.emit_stage(
+                                        "client_select",
+                                        format!(
+                                            "Innertube client {} ({})",
+                                            profile.client_name(),
+                                            profile.client_version()
+                                        ),
+                                        None,
+                                    );
+                                    if probe_stream_not_forbidden_for_spec(
+                                        ctx,
+                                        src,
+                                        profile.user_agent(),
+                                        format_spec,
+                                        audio_lang,
+                                    )
+                                    .await
+                                    {
+                                        if !is_loopback
+                                            && let Ok(mut guard) = LAST_WORKING_CLIENT.lock()
+                                        {
+                                            *guard = Some(profile);
+                                        }
+                                        return Ok(Some(src.clone()));
+                                    }
+                                    ctx.emit_stage(
+                                        "http_status",
+                                        format!(
+                                            "Stream probe HTTP 403/401 for Innertube client {}",
+                                            profile.client_name()
+                                        ),
+                                        None,
+                                    );
+                                }
                             }
                             Ok(None) => {
                                 let pstat = player_json
@@ -186,40 +242,6 @@ pub async fn resolve_youtube_from_html_for_spec(
                         "HTTP 403: all Innertube client profiles exhausted".to_string(),
                     ));
                 }
-                for (profile, source) in playable_sources.iter().skip(skip_profiles) {
-                    ctx.emit_stage(
-                        "client_select",
-                        format!(
-                            "Innertube client {} ({})",
-                            profile.client_name(),
-                            profile.client_version()
-                        ),
-                        None,
-                    );
-                    if probe_stream_not_forbidden_for_spec(
-                        ctx,
-                        source,
-                        profile.user_agent(),
-                        format_spec,
-                        audio_lang,
-                    )
-                    .await
-                    {
-                        return Ok(Some(source.clone()));
-                    }
-                    ctx.emit_stage(
-                        "http_status",
-                        format!(
-                            "Stream probe HTTP 403/401 for Innertube client {}",
-                            profile.client_name()
-                        ),
-                        None,
-                    );
-                }
-                let is_loopback = final_url.host_str().is_some_and(|h| {
-                    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
-                });
-                let probe_loopback = std::env::var("RUVID_PROBE_LOOPBACK").as_deref() == Ok("1");
                 if !is_loopback || probe_loopback {
                     return Err(RuviError::Network(
                         "HTTP 403: all Innertube stream probes forbidden on current network route"

@@ -163,3 +163,157 @@ $('reset').addEventListener('click', async () => {
   await chrome.storage.local.set({ [SETTINGS_KEY]: Object.assign({}, DEFAULTS) });
   render(DEFAULTS);
 });
+
+const JOB_LOGS_KEY = 'ruvitube.jobLogs';
+let cachedJobLogs = [];
+let selectedJobId = null;
+
+function formatDuration(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '';
+  if (ms < 1000) return ms + ' ms';
+  return (ms / 1000).toFixed(1) + ' sn';
+}
+
+function renderJobLogDetail(rec) {
+  const detail = $('jobLogDetail');
+  if (!detail) return;
+  detail.textContent = '';
+  if (!rec) {
+    const empty = document.createElement('div');
+    empty.className = 'log-empty';
+    empty.textContent = 'Detaylarını görmek için soldan bir dosya seçin.';
+    detail.appendChild(empty);
+    return;
+  }
+  const head = document.createElement('div');
+  head.className = 'job-detail-head';
+  const strong = document.createElement('strong');
+  strong.textContent = rec.fileName || rec.title || 'İndirme';
+  const meta = document.createElement('span');
+  const dur = formatDuration(rec.durationMs);
+  meta.textContent = `${rec.type || 'Video'} · ${rec.quality || 'best'}${dur ? ' · ' + dur : ''} · ${rec.url || ''}`;
+  head.append(strong, meta);
+
+  const entriesBox = document.createElement('div');
+  entriesBox.className = 'job-detail-entries';
+  const entries = Array.isArray(rec.entries) ? rec.entries : [];
+  if (!entries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'log-empty';
+    empty.textContent = 'Bu iş için henüz günlük satırı yok.';
+    entriesBox.appendChild(empty);
+  } else {
+    for (const e of entries) {
+      const row = document.createElement('div');
+      row.className = 'log-entry ' + (e.level || 'info');
+      const tm = document.createElement('span');
+      tm.className = 'log-entry-time';
+      tm.textContent = e.time || '';
+      const st = document.createElement('span');
+      st.className = 'log-entry-stage';
+      st.textContent = e.stage ? `[${e.stage}]` : '[log]';
+      const tx = document.createElement('span');
+      tx.className = 'log-entry-text';
+      tx.textContent = e.text || '';
+      row.append(tm, st, tx);
+      entriesBox.appendChild(row);
+    }
+  }
+  detail.append(head, entriesBox);
+}
+
+function renderJobLogs(list) {
+  const box = $('jobHistoryList');
+  if (!box) return;
+  cachedJobLogs = Array.isArray(list) ? list.slice(0, 10) : [];
+  box.textContent = '';
+  if (!cachedJobLogs.length) {
+    selectedJobId = null;
+    const empty = document.createElement('div');
+    empty.className = 'log-empty';
+    empty.textContent = 'Henüz indirme kaydı yok.';
+    box.appendChild(empty);
+    renderJobLogDetail(null);
+    return;
+  }
+  if (!selectedJobId || !cachedJobLogs.some(x => x.jobId === selectedJobId)) {
+    selectedJobId = cachedJobLogs[0].jobId;
+  }
+  cachedJobLogs.forEach((rec, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'job-history-item' + (rec.jobId === selectedJobId ? ' active' : '');
+    const title = document.createElement('div');
+    title.className = 'job-history-title';
+    title.textContent = `${idx + 1}. ${rec.fileName || rec.title || rec.url || 'Dosya'}`;
+
+    const meta = document.createElement('div');
+    meta.className = 'job-history-meta';
+    const fmt = document.createElement('span');
+    fmt.className = 'badge';
+    fmt.textContent = rec.type || 'Video';
+
+    const status = document.createElement('span');
+    if (rec.state === 'done' && rec.ok !== false) {
+      status.className = 'badge ok';
+      status.textContent = 'Tamamlandı';
+    } else if (rec.state === 'failed' || rec.ok === false) {
+      status.className = 'badge err';
+      status.textContent = 'Hata';
+    } else {
+      status.className = 'badge run';
+      status.textContent = 'Sürüyor';
+    }
+    meta.append(fmt, status);
+    const dur = formatDuration(rec.durationMs);
+    if (dur) {
+      const dSpan = document.createElement('span');
+      dSpan.textContent = dur;
+      meta.appendChild(dSpan);
+    }
+    btn.append(title, meta);
+    btn.addEventListener('click', () => {
+      selectedJobId = rec.jobId;
+      renderJobLogs(cachedJobLogs);
+    });
+    box.appendChild(btn);
+  });
+  const activeRec = cachedJobLogs.find(x => x.jobId === selectedJobId) || cachedJobLogs[0];
+  renderJobLogDetail(activeRec);
+}
+
+async function loadJobLogs() {
+  try {
+    const res = await chrome.runtime.sendMessage({ action: 'get_job_logs' });
+    if (res && res.ok) renderJobLogs(res.logs);
+  } catch (_) {}
+}
+
+if ($('btnClearJobLogs')) {
+  $('btnClearJobLogs').addEventListener('click', () => {
+    chrome.runtime.sendMessage({ action: 'clear_job_logs' }).then(() => renderJobLogs([])).catch(() => {});
+  });
+}
+
+if ($('btnCopyJobLog')) {
+  $('btnCopyJobLog').addEventListener('click', () => {
+    const rec = cachedJobLogs.find(x => x.jobId === selectedJobId);
+    if (!rec) return;
+    const lines = [
+      `Dosya: ${rec.fileName || rec.title || ''}`,
+      `Format: ${rec.type || ''} (${rec.quality || ''})`,
+      `URL: ${rec.url || ''}`,
+      `Durum: ${rec.state || ''} ${rec.error || ''}`,
+      '---'
+    ].concat((rec.entries || []).map(e => `${e.time || ''} [${e.stage || 'log'}] ${e.text || ''}`));
+    navigator.clipboard.writeText(lines.join('\n')).catch(() => {});
+  });
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[JOB_LOGS_KEY]) {
+    renderJobLogs(changes[JOB_LOGS_KEY].newValue || []);
+  }
+});
+
+loadJobLogs();

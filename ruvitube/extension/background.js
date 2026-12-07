@@ -10,8 +10,9 @@
 const HOST = 'com.ruvitube.nativehost';
 const ALL_IN_ONE_URL = 'https://raw.githubusercontent.com/mtahiryilmazz/RuviTools/main/ruvitube/installer/RuviTube-AllInOne.cmd';
 const JOBS_KEY = 'ruvitube.jobs';
-const LOGS_KEY = 'ruvitube.logs';
-const MAX_LOGS = 120;
+const JOB_LOGS_KEY = 'ruvitube.jobLogs';
+const MAX_JOB_LOGS = 10;
+const MAX_ENTRIES_PER_JOB = 200;
 const SETTINGS_KEY = 'ruvitube.settings';
 const TAB_MEDIA_KEY = 'ruvitube.tabMedia';
 const DISABLE_UPDATE_KEY = 'ruvitube.disableUpdateCheck';
@@ -33,8 +34,8 @@ const AUDIO_QUALITIES = ['320kbps', '256kbps', '192kbps', '128kbps', 'vbr', 'ori
 const MEDIA_TYPES = ['Video', 'MP4', 'WEBM', 'MP3', 'M4A', 'OPUS', 'WAV', 'AAC', 'Original', 'SUBTITLE'];
 
 let jobsCache = null;
-let logsCache = null;
-let lastLogSig = '';
+let jobLogsCache = null;
+let jobLogLock = Promise.resolve();
 
 function formatLogTime(ts) {
   const d = new Date(ts);
@@ -42,28 +43,68 @@ function formatLogTime(ts) {
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
-async function getLogs() {
-  if (logsCache) return logsCache;
-  try {
-    const stored = await chrome.storage.session.get(LOGS_KEY);
-    logsCache = Array.isArray(stored && stored[LOGS_KEY]) ? stored[LOGS_KEY] : [];
-  } catch (_) {
-    logsCache = [];
-  }
-  return logsCache;
+function withJobLogLock(fn) {
+  const run = jobLogLock.then(fn, fn);
+  jobLogLock = run.then(() => undefined, () => undefined);
+  return run;
 }
 
-async function appendLog(level, source, text) {
-  const msg = String(text || '').trim();
-  if (!msg) return;
-  const sig = level + '|' + source + '|' + msg;
-  if (sig === lastLogSig) return;
-  lastLogSig = sig;
-  const logs = await getLogs();
-  logs.push({ ts: Date.now(), time: formatLogTime(Date.now()), level, source: String(source || 'bg'), text: msg.slice(0, 320) });
-  if (logs.length > MAX_LOGS) logs.splice(0, logs.length - MAX_LOGS);
-  logsCache = logs;
-  chrome.storage.session.set({ [LOGS_KEY]: logs }).catch(() => {});
+async function getJobLogs() {
+  if (jobLogsCache) return jobLogsCache;
+  try {
+    const stored = await chrome.storage.local.get(JOB_LOGS_KEY);
+    jobLogsCache = Array.isArray(stored && stored[JOB_LOGS_KEY]) ? stored[JOB_LOGS_KEY] : [];
+  } catch (_) {
+    jobLogsCache = [];
+  }
+  return jobLogsCache;
+}
+
+async function persistJobLogs(list) {
+  jobLogsCache = list.slice(0, MAX_JOB_LOGS);
+  await chrome.storage.local.set({ [JOB_LOGS_KEY]: jobLogsCache }).catch(() => {});
+}
+
+function upsertJobLogEntry(job, patch = {}, logLine = null) {
+  if (!job || !job.jobId) return Promise.resolve();
+  return withJobLogLock(async () => {
+    const list = await getJobLogs();
+    const idx = list.findIndex(item => item.jobId === job.jobId);
+    const now = Date.now();
+    let rec = idx >= 0 ? list[idx] : {
+      jobId: job.jobId,
+      title: job.title || job.label || job.url || 'İndirme',
+      fileName: job.fileName || '',
+      type: job.type || 'Video',
+      quality: job.quality || 'best',
+      url: job.url || '',
+      state: job.state || 'running',
+      ok: job.ok !== false,
+      error: job.error || '',
+      startedAt: job.createdAt || now,
+      finishedAt: null,
+      durationMs: null,
+      entries: [],
+      _lastSig: ''
+    };
+    Object.assign(rec, patch);
+    if (logLine && logLine.text) {
+      const msg = String(logLine.text).trim().slice(0, 360);
+      const stage = String(logLine.stage || '').trim();
+      const level = logLine.level || 'info';
+      const sig = level + '|' + stage + '|' + msg;
+      if (msg && sig !== rec._lastSig) {
+        rec._lastSig = sig;
+        rec.entries.push({ time: formatLogTime(now), level, stage, text: msg });
+        if (rec.entries.length > MAX_ENTRIES_PER_JOB) {
+          rec.entries.splice(0, rec.entries.length - MAX_ENTRIES_PER_JOB);
+        }
+      }
+    }
+    if (idx >= 0) list.splice(idx, 1);
+    list.unshift(rec);
+    await persistJobLogs(list);
+  });
 }
 let tabMediaCache = null;
 let lock = Promise.resolve();
@@ -414,6 +455,27 @@ async function finishJob(jobId, patch) {
   }
 
   disposePort(jobId);
+  const finishedAt = Date.now();
+  const durationMs = job.createdAt ? Math.max(0, finishedAt - job.createdAt) : null;
+  upsertJobLogEntry(
+    job,
+    {
+      state: job.state,
+      ok: job.ok !== false,
+      error: job.error || '',
+      fileName: job.fileName || '',
+      title: job.title || job.label || job.fileName || job.url,
+      finishedAt,
+      durationMs
+    },
+    {
+      level: job.ok === false ? 'error' : 'ok',
+      stage: job.ok === false ? 'error' : 'done',
+      text: job.ok === false
+        ? (job.error || job.status || 'İşlem başarısız.')
+        : ('Tamamlandı: ' + (job.fileName || job.label || 'Dosya hazır'))
+    }
+  ).catch(() => {});
   await broadcast(job);
   await promoteQueued();
   if (job.ok !== false && job.filePath) await afterDownload(job);
@@ -570,6 +632,21 @@ async function startNativeJob(job) {
         }
       }
     }
+    upsertJobLogEntry(
+      job,
+      {
+        state: 'running',
+        title: job.title || job.label || job.url,
+        type: job.type,
+        quality: job.quality,
+        url: job.url
+      },
+      {
+        level: 'info',
+        stage: 'start',
+        text: `Başlatıldı: ${job.type} (${job.quality}) · jobs=${jobs} · cookie=${cookieHeader ? 'evet' : 'hayır'} · hybridVideo=${payload.directVideoUrl ? 'evet' : 'hayır'} · hybridAudio=${payload.directAudioUrl ? 'evet' : 'hayır'}`
+      }
+    ).catch(() => {});
     port.postMessage(payload);
   } catch (e) {
     await finishJob(job.jobId, {
@@ -705,13 +782,6 @@ async function onNativeEvent(msg) {
   }
 
   if (msg.done) {
-    appendLog(
-      msg.ok === false ? 'error' : 'ok',
-      jobId.slice(0, 8),
-      msg.ok === false
-        ? (msg.error || msg.status || 'Hata')
-        : ('Tamamlandı: ' + (msg.fileName || job.label || ''))
-    );
     await finishJob(jobId, {
       ok: msg.ok !== false,
       percent: msg.ok === false ? 0 : (typeof msg.percent === 'number' ? msg.percent : (job.percent || 100)),
@@ -726,8 +796,13 @@ async function onNativeEvent(msg) {
 
   if (msg.percent !== undefined || msg.status) {
     if ((msg.stageDetail || msg.status) && msg.stage !== 'ruvic_convert') {
-      const detail = (msg.stage ? '[' + msg.stage + '] ' : '') + (msg.stageDetail || msg.status);
-      appendLog(/403|hata|error|fail|kesildi/i.test(detail) ? 'warn' : 'info', jobId.slice(0, 8), detail);
+      const detail = String(msg.stageDetail || msg.status);
+      const lvl = /403|hata|error|fail|kesildi/i.test(detail) ? 'warn' : 'info';
+      upsertJobLogEntry(job, { state: job.state || 'running' }, {
+        level: lvl,
+        stage: msg.stage || '',
+        text: detail
+      }).catch(() => {});
     }
     const updated = await patchJob(jobId, {
       percent: typeof msg.percent === 'number' ? msg.percent : job.percent,
@@ -1099,17 +1174,22 @@ if (chrome.tabs) {
     chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       if (tabId < 0 || !changeInfo.url) return;
       withMediaLock(async () => {
-        ytDirectStreams.delete(tabId);
         const map = await getTabMediaMap();
         const prev = map[String(tabId)];
         let sameDoc = false;
+        let sameYtVideo = false;
         if (prev && prev.url) {
           try {
             const a = new URL(prev.url);
             const b = new URL(changeInfo.url);
             sameDoc = (a.origin === b.origin && a.pathname === b.pathname);
+            const av = a.searchParams.get('v') || '';
+            const bv = b.searchParams.get('v') || '';
+            if (av && bv && av === bv) sameYtVideo = true;
+            else if (sameDoc && /^\/(?:shorts|live|embed)\//.test(a.pathname)) sameYtVideo = true;
           } catch (_) {}
         }
+        if (!sameYtVideo) ytDirectStreams.delete(tabId);
         if (!sameDoc) {
           map[String(tabId)] = {
             tabId,
@@ -1422,15 +1502,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.action === 'get_logs') {
-    getLogs().then(logs => sendResponse({ ok: true, logs })).catch(() => sendResponse({ ok: true, logs: [] }));
+  if (message.action === 'get_job_logs') {
+    getJobLogs().then(logs => sendResponse({ ok: true, logs })).catch(() => sendResponse({ ok: true, logs: [] }));
     return true;
   }
 
-  if (message.action === 'clear_logs') {
-    logsCache = [];
-    lastLogSig = '';
-    chrome.storage.session.set({ [LOGS_KEY]: [] }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+  if (message.action === 'clear_job_logs') {
+    withJobLogLock(async () => {
+      jobLogsCache = [];
+      await chrome.storage.local.set({ [JOB_LOGS_KEY]: [] });
+    }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
     return true;
   }
 

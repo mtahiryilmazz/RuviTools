@@ -724,58 +724,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     const list = Object.values(rawMap).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     renderJobsList(list);
   }
-  if (area === 'session' && changes['ruvitube.logs']) {
-    renderLogsList(changes['ruvitube.logs'].newValue || []);
-  }
 });
-
-function renderLogsList(logs) {
-  const box = $('logList');
-  const badge = $('logCount');
-  if (!box) return;
-  const items = Array.isArray(logs) ? logs : [];
-  if (badge) badge.textContent = items.length + ' kayıt';
-  box.textContent = '';
-  if (!items.length) {
-    const empty = document.createElement('div');
-    empty.className = 'empty-state';
-    empty.textContent = 'Henüz arka plan kaydı yok.';
-    box.appendChild(empty);
-    return;
-  }
-  for (let i = items.length - 1; i >= 0; i--) {
-    const entry = items[i];
-    const row = document.createElement('div');
-    row.className = 'log-row ' + (entry.level || 'info');
-    const ts = document.createElement('span');
-    ts.className = 'log-ts';
-    ts.textContent = entry.time || '';
-    const src = document.createElement('span');
-    src.className = 'log-src';
-    src.textContent = entry.source || 'bg';
-    const txt = document.createElement('span');
-    txt.className = 'log-txt';
-    txt.textContent = entry.text || '';
-    row.append(ts, src, txt);
-    box.appendChild(row);
-  }
-}
-
-async function loadLogs() {
-  try {
-    const res = await chrome.runtime.sendMessage({ action: 'get_logs' });
-    if (res && res.ok) renderLogsList(res.logs);
-  } catch (_) {}
-}
-
-const clearLogsBtn = $('btnClearLogs');
-if (clearLogsBtn) {
-  clearLogsBtn.addEventListener('click', e => {
-    e.preventDefault();
-    e.stopPropagation();
-    chrome.runtime.sendMessage({ action: 'clear_logs' }).then(() => renderLogsList([])).catch(() => {});
-  });
-}
 
 $('options').addEventListener('click', () => {
   chrome.runtime.openOptionsPage();
@@ -794,5 +743,4 @@ initUpdateBanner();
 loadJobsSetting();
 refreshActiveTabMedia(false);
 loadJobs();
-loadLogs();
 setInterval(loadJobs, 600);
