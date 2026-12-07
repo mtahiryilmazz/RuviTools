@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 860" width="1200" height="860" font-family="Segoe UI, system-ui, -apple-system, sans-serif">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0e14"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff5714"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#16a34a"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="860" fill="url(#bgGrad)" rx="16"/>
+
+  <!-- Header -->
+  <rect x="28" y="24" width="1144" height="84" rx="12" fill="#131822" stroke="#232b3b"/>
+  <rect x="44" y="42" width="6" height="48" rx="3" fill="url(#accentGrad)"/>
+  <text x="64" y="62" fill="#f8fafc" font-size="22" font-weight="700">RuviTools v2.8.0 vs. yt-dlp + FFmpeg + Deno — Kapsamlı Kıyaslama Panosu</text>
+  <text x="64" y="88" fill="#94a3b8" font-size="13">%100 Saf Rust (rustls, in-process ruvid+ruvic, zero external binaries) · Ölçüm Tarihi: 2026-12-07 · Windows x64 Release LTO</text>
+  <rect x="1005" y="46" width="148" height="36" rx="18" fill="#18231d" stroke="#22c55e"/>
+  <text x="1079" y="69" fill="#4ade80" font-size="13" font-weight="700" text-anchor="middle">246 / 246 TEST PASS</text>
+
+  <!-- KPI Row -->
+  <g transform="translate(28,124)">
+    <rect width="272" height="92" rx="12" fill="#131822" stroke="#232b3b"/>
+    <text x="18" y="28" fill="#94a3b8" font-size="12" font-weight="600">TOPLAM DİSK BOYUTU (CLI+HOST)</text>
+    <text x="18" y="62" fill="#ff5714" font-size="28" font-weight="800">22.5 MB</text>
+    <text x="18" y="80" fill="#cbd5e1" font-size="11.5">yt-dlp+FFmpeg+Deno: ~423 MB (18.8x küçük)</text>
+  </g>
+  <g transform="translate(318,124)">
+    <rect width="272" height="92" rx="12" fill="#131822" stroke="#232b3b"/>
+    <text x="18" y="28" fill="#94a3b8" font-size="12" font-weight="600">SOĞUK BAŞLANGIÇ (ruvihost / ruvid)</text>
+    <text x="18" y="62" fill="#22c55e" font-size="28" font-weight="800">9.8 / 13.4 ms</text>
+    <text x="18" y="80" fill="#cbd5e1" font-size="11.5">yt-dlp (PyInstaller): 450–1,200 ms (~50x hızlı)</text>
+  </g>
+  <g transform="translate(608,124)">
+    <rect width="272" height="92" rx="12" fill="#131822" stroke="#232b3b"/>
+    <text x="18" y="28" fill="#94a3b8" font-size="12" font-weight="600">MP3 320 KBPS DÖNÜŞÜM (3:38)</text>
+    <text x="18" y="62" fill="#38bdf8" font-size="28" font-weight="800">2.02 sn</text>
+    <text x="18" y="80" fill="#cbd5e1" font-size="11.5">~108x gerçek zamanlı · Saf Rust (FFmpeg yok)</text>
+  </g>
+  <g transform="translate(898,124)">
+    <rect width="274" height="92" rx="12" fill="#131822" stroke="#232b3b"/>
+    <text x="18" y="28" fill="#94a3b8" font-size="12" font-weight="600">50.3 MB MP4 FASTSTART REMUX</text>
+    <text x="18" y="62" fill="#a78bfa" font-size="28" font-weight="800">42.4 ms</text>
+    <text x="18" y="80" fill="#cbd5e1" font-size="11.5">~1,187 MB/sn · 3.53 MB özel RAM (Streaming I/O)</text>
+  </g>
+
+  <!-- Panel 1: Disk Footprint Bar Chart -->
+  <g transform="translate(28,234)">
+    <rect width="560" height="276" rx="12" fill="#131822" stroke="#232b3b"/>
+    <text x="20" y="30" fill="#f1f5f9" font-size="15" font-weight="700">1. Disk Boyutu ve Bileşen Dağılımı (MB — Düşük Daha İyi)</text>
+
+    <text x="20" y="66" fill="#e2e8f0" font-size="12.5" font-weight="600">ruvihost.exe (in-process ruvid+ruvic)</text>
+    <rect x="20" y="74" width="18" height="18" rx="4" fill="url(#accentGrad)"/>
+    <text x="46" y="87" fill="#fb923c" font-size="12" font-weight="700">7.76 MB</text>
+
+    <text x="20" y="114" fill="#e2e8f0" font-size="12.5" font-weight="600">ruvid.exe + ruvic.exe + ruvihost.exe (Tam CLI/Host)</text>
+    <rect x="20" y="122" width="44" height="18" rx="4" fill="url(#greenGrad)"/>
+    <text x="72" y="135" fill="#4ade80" font-size="12" font-weight="700">22.53 MB</text>
+
+    <text x="20" y="162" fill="#e2e8f0" font-size="12.5" font-weight="600">RuviTools Tam Ekosistem (+ ruvi-studio.exe GUI)</text>
+    <rect x="20" y="170" width="66" height="18" rx="4" fill="url(#blueGrad)"/>
+    <text x="94" y="183" fill="#38bdf8" font-size="12" font-weight="700">34.30 MB</text>
+
+    <text x="20" y="210" fill="#94a3b8" font-size="12.5" font-weight="600">yt-dlp (~18) + FFmpeg (~140) + FFprobe (~140) + Deno (~125)</text>
+    <rect x="20" y="218" width="468" height="18" rx="4" fill="#ef4444" opacity="0.85"/>
+    <text x="494" y="231" fill="#f87171" font-size="12" font-weight="700">~423 MB</text>
+
+    <text x="20" y="260" fill="#64748b" font-size="11">* RuviTools harici Python, Deno JS motoru veya FFmpeg DLL/EXE kurulumu gerektirmez.</text>
+  </g>
+
+  <!-- Panel 2: Speed & Parallelism -->
+  <g transform="translate(612,234)">
+    <rect width="560" height="276" rx="12" fill="#131822" stroke="#232b3b"/>
+    <text x="20" y="30" fill="#f1f5f9" font-size="15" font-weight="700">2. Başlangıç, Paralel İndirme ve Dönüşüm Hızı</text>
+
+    <text x="20" y="66" fill="#e2e8f0" font-size="12.5" font-weight="600">Soğuk Başlangıç: ruvihost.exe vs yt-dlp.exe</text>
+    <rect x="20" y="74" width="12" height="16" rx="4" fill="#22c55e"/>
+    <text x="40" y="86" fill="#4ade80" font-size="11.5" font-weight="700">9.8 ms (ruvihost)</text>
+    <rect x="20" y="96" width="430" height="16" rx="4" fill="#ef4444" opacity="0.8"/>
+    <text x="458" y="108" fill="#f87171" font-size="11.5" font-weight="700">~800 ms (yt-dlp)</text>
+
+    <text x="20" y="140" fill="#e2e8f0" font-size="12.5" font-weight="600">Paralel Range Motoru (--jobs 1..16)</text>
+    <rect x="20" y="148" width="380" height="16" rx="4" fill="url(#blueGrad)"/>
+    <text x="408" y="160" fill="#38bdf8" font-size="11.5" font-weight="700">Yerleşik rustls + HTTP/2</text>
+
+    <text x="20" y="188" fill="#e2e8f0" font-size="12.5" font-weight="600">Süreç İçi (In-Process) Remux / MP3</text>
+    <rect x="20" y="196" width="340" height="16" rx="4" fill="url(#accentGrad)"/>
+    <text x="368" y="208" fill="#fb923c" font-size="11.5" font-weight="700">0 alt süreç · 2.02s MP3</text>
+
+    <text x="20" y="242" fill="#cbd5e1" font-size="11.5">• YouTube DASH 16 parça + remux: 1.54 sn · 10.8 MB özel RAM</text>
+    <text x="20" y="260" fill="#cbd5e1" font-size="11.5">• svpuc=1 + rqh=1 tek-GET optimizasyonu (chunk-25 403 engellendi)</text>
+  </g>
+
+  <!-- Panel 3: Capability Matrix -->
+  <g transform="translate(28,528)">
+    <rect width="1144" height="304" rx="12" fill="#131822" stroke="#232b3b"/>
+    <text x="20" y="30" fill="#f1f5f9" font-size="15" font-weight="700">3. Masaüstü Ortam, Erişilebilirlik, Modüller ve Dürüst Kapsam Kıyaslaması</text>
+
+    <!-- Table Header -->
+    <rect x="20" y="44" width="1104" height="30" rx="6" fill="#181f2c"/>
+    <text x="34" y="64" fill="#94a3b8" font-size="12" font-weight="700">KRİTER / MODÜL</text>
+    <text x="320" y="64" fill="#fb923c" font-size="12" font-weight="700">RUVITOOLS v2.8.0 (SAF RUST)</text>
+    <text x="740" y="64" fill="#94a3b8" font-size="12" font-weight="700">yt-dlp + FFmpeg + Deno</text>
+
+    <!-- Rows -->
+    <g font-size="12">
+      <text x="34" y="98" fill="#f1f5f9" font-weight="600">Masaüstü GUI &amp; Tarayıcı Eklentisi</text>
+      <text x="320" y="98" fill="#4ade80">Yerleşik RuviStudio (egui) + RuviTube MV3 (genel medya)</text>
+      <text x="740" y="98" fill="#cbd5e1">Yok (yalnızca CLI; 3. parti arayüz gerekir)</text>
+
+      <line x1="20" y1="110" x2="1124" y2="110" stroke="#1e293b"/>
+      <text x="34" y="132" fill="#f1f5f9" font-weight="600">Kurulum &amp; Erişilebilirlik</text>
+      <text x="320" y="132" fill="#4ade80">Tek satır PowerShell (irm|iex), Türkçe UI, canlı Log Paneli</text>
+      <text x="740" y="132" fill="#cbd5e1">3 ayrı ikili + PATH ayarı + İngilizce CLI bayrakları</text>
+
+      <line x1="20" y1="144" x2="1124" y2="144" stroke="#1e293b"/>
+      <text x="34" y="166" fill="#f1f5f9" font-weight="600">Paralel İndirme &amp; Devam Ettirme</text>
+      <text x="320" y="166" fill="#4ade80">Yerleşik --jobs 1..16, ETag .checkpoint.json, çoklu-WAN</text>
+      <text x="740" y="166" fill="#cbd5e1">-N (fragment) / harici aria2c gerekir</text>
+
+      <line x1="20" y1="178" x2="1124" y2="178" stroke="#1e293b"/>
+      <text x="34" y="200" fill="#f1f5f9" font-weight="600">Konteyner &amp; Ses Motoru</text>
+      <text x="320" y="200" fill="#4ade80">Saf Rust MP4/WebM/TS mux-trim, Symphonia+MP3/WAV</text>
+      <text x="740" y="200" fill="#38bdf8">FFmpeg: tüm video/ses kodeklerinde yeniden kodlama</text>
+
+      <line x1="20" y1="212" x2="1124" y2="212" stroke="#1e293b"/>
+      <text x="34" y="234" fill="#f1f5f9" font-weight="600">YouTube JS Challenge / PO Token</text>
+      <text x="320" y="234" fill="#fbbf24">5 anonim Innertube profili (bazı videolarda 403/PO Token)</text>
+      <text x="740" y="234" fill="#4ade80">Deno JS motoru + tarayıcı çereziyle en geniş kapsam</text>
+
+      <line x1="20" y1="246" x2="1124" y2="246" stroke="#1e293b"/>
+      <text x="34" y="268" fill="#f1f5f9" font-weight="600">Güvenlik &amp; Tedarik Zinciri</text>
+      <text x="320" y="268" fill="#4ade80">rustls-tls, deny.toml, SSRF/DRM koruması, 0 harici exe</text>
+      <text x="740" y="268" fill="#cbd5e1">Python/Deno/C++ karma yığın, geniş saldırı yüzeyi</text>
+    </g>
+
+    <text x="20" y="294" fill="#64748b" font-size="11">Özet: RuviTools boyut, hız, düşük RAM, tek tık masaüstü/tarayıcı deneyimi ve sıfır bağımlılıkta açık ara öndedir; yt-dlp+Deno ise karmaşık JS/PO-Token korumalı YouTube videolarında daha geniş kapsama sahiptir.</text>
+  </g>
+</svg>
