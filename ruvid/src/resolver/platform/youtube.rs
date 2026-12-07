@@ -122,16 +122,62 @@ pub async fn resolve_youtube_from_html_for_spec(
             for profile in profiles {
                 // Never send desktop web visitor_data to mobile/VR/TV Innertube clients,
                 // as mismatched visitorData triggers Google HTTP 403 on googlevideo.com.
-                if let Ok(player_json) =
-                    query_innertube_player(ctx, &api_url, &video_id, None, profile).await
-                    && let Ok(Some(source)) = parse_player_response_json(
-                        raw_url,
-                        &innertube_base,
-                        &player_json,
-                        Some(profile.user_agent()),
-                    )
-                {
-                    playable_sources.push((profile, source));
+                match query_innertube_player(ctx, &api_url, &video_id, None, profile).await {
+                    Ok(player_json) => {
+                        match parse_player_response_json(
+                            raw_url,
+                            &innertube_base,
+                            &player_json,
+                            Some(profile.user_agent()),
+                        ) {
+                            Ok(Some(source)) => {
+                                ctx.emit_stage(
+                                    "innertube",
+                                    format!(
+                                        "{} ({}) -> OK ({} akış)",
+                                        profile.client_name(),
+                                        profile.client_version(),
+                                        source.streams.len()
+                                    ),
+                                    None,
+                                );
+                                playable_sources.push((profile, source));
+                            }
+                            Ok(None) => {
+                                let pstat = player_json
+                                    .pointer("/playabilityStatus/status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("NO_STREAMS");
+                                let reason = player_json
+                                    .pointer("/playabilityStatus/reason")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                ctx.emit_stage(
+                                    "innertube",
+                                    if reason.is_empty() {
+                                        format!("{} -> {pstat}", profile.client_name())
+                                    } else {
+                                        format!("{} -> {pstat}: {reason}", profile.client_name())
+                                    },
+                                    None,
+                                );
+                            }
+                            Err(e) => {
+                                ctx.emit_stage(
+                                    "innertube",
+                                    format!("{} -> parse err: {e}", profile.client_name()),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ctx.emit_stage(
+                            "innertube",
+                            format!("{} -> req err: {e}", profile.client_name()),
+                            None,
+                        );
+                    }
                 }
             }
             if !playable_sources.is_empty() {
