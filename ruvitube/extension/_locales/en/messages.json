@@ -1,6 +1,6 @@
 {
   "extName": { "message": "RuviTube" },
-  "extDesc": { "message": "RuviTube v2.0 (RuviTools Pure Rust Engine): Download YouTube videos, audio, and clips with high speed." },
+  "extDesc": { "message": "RuviTube v2.8 (RuviTools Pure Rust Engine): General web media capture, HLS/DASH, YouTube video/MP3, and parallel downloads." },
 
   "btnClipTitle": { "message": "Download a time range" },
   "clipTitle": { "message": "Download clip" },
@@ -64,8 +64,15 @@
   "popupOpenYoutube": { "message": "Open a video on YouTube" },
   "popupSettings": { "message": "Settings" },
   "popupDownloads": { "message": "Downloads" },
-  "popupLast": { "message": "Recent jobs" },
+  "popupLast": { "message": "Download queue" },
   "popupVersion": { "message": "Version" },
+  "popupMediaHub": { "message": "Active Tab Media Hub" },
+  "popupScanPage": { "message": "Scan Page" },
+  "popupClearMedia": { "message": "Clear" },
+  "popupDrmWarning": { "message": "DRM-protected stream detected. RuviTube does not circumvent DRM." },
+  "popupRetry": { "message": "Retry" },
+  "popupCancel": { "message": "Cancel" },
+  "popupOpen": { "message": "Open" },
 
   "hostMissing": { "message": "Native host connection failed. Run the installer." }
 }

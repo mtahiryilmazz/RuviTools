@@ -797,3 +797,286 @@ fn native_audio_real_wav_to_mp3_cbr_and_vbr_decodes_cleanly() {
     );
     assert_no_temp_files(tmp.path());
 }
+
+fn wrap_ts_packets(pid: u16, pusi_first: bool, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut first = true;
+    let mut cc = 0u8;
+    while offset < payload.len() {
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = (if first && pusi_first { 0x40 } else { 0x00 }) | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = (pid & 0xFF) as u8;
+        let remain = payload.len() - offset;
+        if remain >= 184 {
+            pkt[3] = 0x10 | (cc & 0x0F);
+            pkt[4..188].copy_from_slice(&payload[offset..offset + 184]);
+            offset += 184;
+        } else {
+            // Adaptation field stuffing so exact remaining payload sits at end of 188-byte packet
+            let pad = 184 - remain;
+            pkt[3] = 0x30 | (cc & 0x0F);
+            pkt[4] = (pad - 1) as u8;
+            if pad > 1 {
+                pkt[5] = 0x00;
+                for b in &mut pkt[6..4 + pad] {
+                    *b = 0xFF;
+                }
+            }
+            pkt[4 + pad..188].copy_from_slice(&payload[offset..]);
+            offset = payload.len();
+        }
+        out.extend_from_slice(&pkt);
+        first = false;
+        cc = cc.wrapping_add(1);
+    }
+    out
+}
+
+fn build_pat_section(pmt_pid: u16) -> Vec<u8> {
+    let sec = vec![
+        0x00, // pointer_field
+        0x00, // table_id = PAT
+        0xB0,
+        0x0D, // section_length = 13
+        0x00,
+        0x01, // transport_stream_id
+        0xC1,
+        0x00,
+        0x00, // version/section
+        0x00,
+        0x01, // program_number = 1
+        0xE0 | ((pmt_pid >> 8) as u8 & 0x1F),
+        (pmt_pid & 0xFF) as u8,
+        0,
+        0,
+        0,
+        0, // CRC32 placeholder
+    ];
+    let _ = sec.len();
+    sec
+}
+
+fn build_pmt_section(video_pid: u16, video_type: u8, audio_pid: u16, audio_type: u8) -> Vec<u8> {
+    vec![
+        0x00, // pointer_field
+        0x02, // table_id = PMT
+        0xB0,
+        0x17, // section_length = 23
+        0x00,
+        0x01, // program_number = 1
+        0xC1,
+        0x00,
+        0x00,
+        0xE0 | ((video_pid >> 8) as u8 & 0x1F),
+        (video_pid & 0xFF) as u8,
+        0xF0,
+        0x00, // program_info_length = 0
+        video_type,
+        0xE0 | ((video_pid >> 8) as u8 & 0x1F),
+        (video_pid & 0xFF) as u8,
+        0xF0,
+        0x00,
+        audio_type,
+        0xE0 | ((audio_pid >> 8) as u8 & 0x1F),
+        (audio_pid & 0xFF) as u8,
+        0xF0,
+        0x00,
+        0,
+        0,
+        0,
+        0, // CRC32 placeholder
+    ]
+}
+
+fn build_pes_packet(stream_id: u8, es_payload: &[u8]) -> Vec<u8> {
+    let mut pes = vec![
+        0x00, 0x00, 0x01, stream_id, 0x00, 0x00, // unbounded PES packet length
+        0x80, 0x00, 0x00, // flags + header_data_length = 0
+    ];
+    pes.extend_from_slice(es_payload);
+    pes
+}
+
+#[test]
+fn native_mpegts_probe_and_pes_audio_extraction_to_mp3_wav_and_aac() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Real MP3 audio inside MPEG-TS PES (440 Hz tone) -> probe + extract to MP3 & WAV
+    let wav_bytes = build_pcm_wav_sine(44_100, 2, 1.0, 440.0);
+    let wav_path = tmp.path().join("src_tone.wav");
+    std::fs::write(&wav_path, &wav_bytes).unwrap();
+    let mp3_src = tmp.path().join("src_tone.mp3");
+    native_cmd(tmp.path())
+        .args([
+            "audio",
+            wav_path.to_str().unwrap(),
+            "--to",
+            "mp3",
+            "--bitrate",
+            "192k",
+            "-o",
+            mp3_src.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let raw_mp3 = std::fs::read(&mp3_src).unwrap();
+    let audio_offset = if raw_mp3.starts_with(b"ID3") {
+        let sz = ((usize::from(raw_mp3[6] & 0x7F)) << 21)
+            | ((usize::from(raw_mp3[7] & 0x7F)) << 14)
+            | ((usize::from(raw_mp3[8] & 0x7F)) << 7)
+            | usize::from(raw_mp3[9] & 0x7F);
+        10 + sz
+    } else {
+        0
+    };
+    let mp3_frames = &raw_mp3[audio_offset..];
+
+    let mut ts_mp3 = Vec::new();
+    ts_mp3.extend_from_slice(&wrap_ts_packets(0x0000, true, &build_pat_section(0x0100)));
+    ts_mp3.extend_from_slice(&wrap_ts_packets(
+        0x0100,
+        true,
+        &build_pmt_section(0x0101, 0x1B, 0x0102, 0x03),
+    ));
+    ts_mp3.extend_from_slice(&wrap_ts_packets(
+        0x0101,
+        true,
+        &build_pes_packet(0xE0, &[0x00, 0x00, 0x00, 0x01, 0x67]),
+    ));
+    ts_mp3.extend_from_slice(&wrap_ts_packets(
+        0x0102,
+        true,
+        &build_pes_packet(0xC0, mp3_frames),
+    ));
+
+    let ts_mp3_path = tmp.path().join("capture_mp3.ts");
+    std::fs::write(&ts_mp3_path, &ts_mp3).unwrap();
+
+    let ts_info = probe_json(tmp.path(), &ts_mp3_path);
+    assert_eq!(ts_info.container.format_name, "mpegts");
+    assert!(
+        ts_info
+            .streams
+            .iter()
+            .any(|s| s.kind == StreamKind::Video && s.codec_name == "h264")
+    );
+    let ts_a = ts_info
+        .streams
+        .iter()
+        .find(|s| s.kind == StreamKind::Audio)
+        .expect("ts audio stream");
+    assert_eq!(ts_a.codec_name, "mp3");
+
+    let out_mp3 = tmp.path().join("from_ts.mp3");
+    native_cmd(tmp.path())
+        .args([
+            "audio",
+            ts_mp3_path.to_str().unwrap(),
+            "--to",
+            "mp3",
+            "-o",
+            out_mp3.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let (_, _, sc, rms) = decode_mp3_stats(&std::fs::read(&out_mp3).unwrap());
+    assert!(sc > 44_100, "expected >= 1s decoded MP3 samples, got {sc}");
+    assert!(rms > 0.05, "expected 440Hz tone in TS->MP3, rms={rms}");
+
+    let out_wav = tmp.path().join("from_ts.wav");
+    native_cmd(tmp.path())
+        .args([
+            "audio",
+            ts_mp3_path.to_str().unwrap(),
+            "--to",
+            "wav",
+            "-o",
+            out_wav.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let wav_info = probe_json(tmp.path(), &out_wav);
+    assert_eq!(wav_info.container.format_name, "wav");
+    assert!(wav_info.container.duration_seconds.unwrap_or(0.0) >= 0.8);
+
+    // 2. ADTS AAC inside MPEG-TS PES -> probe detects aac, `audio --to aac` demuxes valid ADTS
+    let adts_frame: [u8; 13] = [
+        0xFF, 0xF1, 0x4C, 0x80, 0x01, 0xBF, 0xFC, // 7-byte ADTS header (48kHz, 2ch, len=13)
+        0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C, // 6-byte AAC-LC frame
+    ];
+    let mut adts_es = Vec::new();
+    for _ in 0..4 {
+        adts_es.extend_from_slice(&adts_frame);
+    }
+    let mut ts_aac = Vec::new();
+    ts_aac.extend_from_slice(&wrap_ts_packets(0x0000, true, &build_pat_section(0x0100)));
+    ts_aac.extend_from_slice(&wrap_ts_packets(
+        0x0100,
+        true,
+        &build_pmt_section(0x0101, 0x1B, 0x0102, 0x0F),
+    ));
+    ts_aac.extend_from_slice(&wrap_ts_packets(
+        0x0102,
+        true,
+        &build_pes_packet(0xC0, &adts_es),
+    ));
+    let ts_aac_path = tmp.path().join("capture_aac.ts");
+    std::fs::write(&ts_aac_path, &ts_aac).unwrap();
+
+    let ts_aac_info = probe_json(tmp.path(), &ts_aac_path);
+    assert_eq!(ts_aac_info.container.format_name, "mpegts");
+    assert!(
+        ts_aac_info
+            .streams
+            .iter()
+            .any(|s| s.kind == StreamKind::Audio && s.codec_name == "aac")
+    );
+
+    let out_aac = tmp.path().join("from_ts.aac");
+    native_cmd(tmp.path())
+        .args([
+            "audio",
+            ts_aac_path.to_str().unwrap(),
+            "--to",
+            "aac",
+            "-o",
+            out_aac.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&out_aac).unwrap(), adts_es);
+
+    // 3. Synthetic all-zero 376-byte .ts must return 0 frames and fail cleanly without fake MP3/WAV
+    let mut empty_ts = vec![0u8; 188 * 2];
+    empty_ts[0] = 0x47;
+    empty_ts[188] = 0x47;
+    let empty_ts_path = tmp.path().join("empty_stub.ts");
+    std::fs::write(&empty_ts_path, &empty_ts).unwrap();
+
+    let mut scratch = Vec::new();
+    let extract = ruvic::backend::native::audio_transcode::extract_ts_audio_stream(
+        &empty_ts_path,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(extract.frames, 0);
+    assert!(extract.codec.is_none());
+    assert!(scratch.is_empty());
+
+    let bad_mp3 = tmp.path().join("should_fail.mp3");
+    native_cmd(tmp.path())
+        .args([
+            "audio",
+            empty_ts_path.to_str().unwrap(),
+            "--to",
+            "mp3",
+            "-o",
+            bad_mp3.to_str().unwrap(),
+        ])
+        .assert()
+        .code(4);
+    assert!(!bad_mp3.exists());
+    assert_no_temp_files(tmp.path());
+}

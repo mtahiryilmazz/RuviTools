@@ -1,7 +1,7 @@
 # RuviTools — Devam ve Tamamlanma Dosyası (`RESUME.md`)
 
-> **Son Güncelleme:** 2026-11-16 14:00 (+03:00)
-> **Durum:** TÜM GEREKSİNİMLER (R1–R7 + M6 Piyasa Benchmark Kıyaslaması) **TAMAMLANDI, DOĞRULANDI VE GITHUB `origin/main` DALINA PUSH EDİLDİ** ✅
+> **Son Güncelleme:** 2026-12-07 (+03:00)
+> **Durum:** v2.8.0 (Saf Rust Motor İyileştirmeleri, Genel Medya Yakalama, Yeniden Tasarlanan RuviTube Studio MV3 Eklentisi, 246/246 Test, 21/21 `verify-all.ps1` ve Canlı Chromium E2E) **TAMAMLANDI VE DOĞRULANDI** ✅
 
 ## 1. Tamamlanan İş Listesi Özeti
 1. **[x] R1 (`ruvid` Paralel Range, DASH 4K/8K, Playlist/Podcast):**

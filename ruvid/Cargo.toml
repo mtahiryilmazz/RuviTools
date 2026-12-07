@@ -1,6 +1,6 @@
 [package]
 name = "ruvid"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"
@@ -15,7 +15,6 @@ default = []
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
-anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
@@ -25,6 +24,7 @@ futures = "0.3"
 indicatif = "0.17"
 mimalloc = { version = "0.1", optional = true }
 quick-xml = "0.37"
+ruvic = { path = "../ruvic" }
 # Pure-Rust TLS (rustls) instead of `default-tls`/native-tls -> openssl-sys.
 # `default-features = false` is required to drop `default-tls`; the default
 # feature set (charset, http2, system-proxy) is re-enabled explicitly below.

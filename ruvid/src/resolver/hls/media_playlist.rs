@@ -8,6 +8,7 @@ use crate::resolver::hls::parser::parse_attribute_list;
 #[derive(Debug, Clone)]
 pub struct ParsedMediaPlaylist {
     pub init_segment_url: Option<String>,
+    pub init_byte_range: Option<ByteRangeSpec>,
     pub segments: Vec<MediaSegment>,
     pub is_vod: bool,
     pub container_ext: String,
@@ -16,6 +17,7 @@ pub struct ParsedMediaPlaylist {
 pub fn parse_media_playlist(base_url: &Url, body: &str) -> RuviResult<ParsedMediaPlaylist> {
     let mut segments = Vec::new();
     let mut init_segment_url = None;
+    let mut init_byte_range = None;
     let mut is_vod = false;
     let mut pending_duration: Option<u64> = None;
     let mut pending_range: Option<ByteRangeSpec> = None;
@@ -43,6 +45,9 @@ pub fn parse_media_playlist(base_url: &Url, body: &str) -> RuviResult<ParsedMedi
                     RuviError::Unsupported(format!("invalid #EXT-X-MAP URI '{uri}': {err}"))
                 })?;
                 init_segment_url = Some(joined.to_string());
+                init_byte_range = attrs
+                    .get("BYTERANGE")
+                    .and_then(|raw| parse_byterange(raw, 0));
             }
             continue;
         }
@@ -97,7 +102,7 @@ pub fn parse_media_playlist(base_url: &Url, body: &str) -> RuviResult<ParsedMedi
     let container_ext = if init_segment_url.is_some()
         || segments
             .first()
-            .is_some_and(|s| s.url.to_ascii_lowercase().contains(".m4s"))
+            .is_some_and(|s| is_isobmff_segment_url(&s.url))
     {
         "mp4".to_string()
     } else {
@@ -106,6 +111,7 @@ pub fn parse_media_playlist(base_url: &Url, body: &str) -> RuviResult<ParsedMedi
 
     Ok(ParsedMediaPlaylist {
         init_segment_url,
+        init_byte_range,
         segments,
         is_vod,
         container_ext,
@@ -123,6 +129,7 @@ pub fn build_single_stream(playlist_url: &Url, parsed: &ParsedMediaPlaylist) -> 
         codecs: None,
         frame_rate: None,
         language: None,
+        init_byte_range: parsed.init_byte_range,
         payload: StreamPayload::Hls {
             playlist_url: playlist_url.to_string(),
             init_segment_url: parsed.init_segment_url.clone(),
@@ -130,6 +137,13 @@ pub fn build_single_stream(playlist_url: &Url, parsed: &ParsedMediaPlaylist) -> 
             is_vod: parsed.is_vod,
         },
     }
+}
+
+fn is_isobmff_segment_url(raw_url: &str) -> bool {
+    let path = Url::parse(raw_url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| raw_url.to_ascii_lowercase());
+    path.ends_with(".m4s") || path.ends_with(".mp4") || path.ends_with(".m4a")
 }
 
 fn parse_byterange(raw: &str, default_offset: u64) -> Option<ByteRangeSpec> {

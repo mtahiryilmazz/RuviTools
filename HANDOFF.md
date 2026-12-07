@@ -83,3 +83,20 @@ Detaylı ölçümler [BENCHMARK.md](file:///d:/mtahiryilmazz/Github/RuviTools/BE
 - **Dogrulama:** `scripts/verify-all.ps1` (4 crate x fmt + clippy `-D warnings` + test, lockfile & TLS denetimi) tamamen **PASS**. Canli HTTPS testi: `ruvid info "https://www.youtube.com/watch?v=jNQXAC9IVRw"` rustls uzerinden basarili.
 - **Dikkat:** `BENCHMARK.md`, `HANDOFF.md`, `BENCHMARK_REPORT.md` ve `docs/ROADMAP_COMPARISON.md` dosyalari **UTF-8 degil** (Turkce metin codepage-1254). Bu dosyalari duzenlerken byte-koruyucu bir yol kullanin, aksi halde normal metin edit'leri sessizce eslesmez veya dosyayi bozar.
 - **Kapsam disi birakilan:** depoda `antigravity-add-model/` adinda, kendi `.git` deposu ve `node_modules`'u olan ilgisiz bir kopya var; `.gitignore`'a eklendi.
+
+---
+
+## 5. v2.8.0 Güncellemesi (2026-12-07)
+
+- **Saf Rust Motoru (`ruvid` & `ruvic`):**
+  - `ruvid` içindeki harici `ruvic.exe` alt süreç çağrıları kaldırılarak doğrudan kütüphane içi (`in-process`) `execute_remux` ve `execute_trim` çağrılarına geçildi; bozuk oransal bayt-kopyalama trim yedek yolu kaldırıldı.
+  - `ruvid/tests/m1_403_and_telemetry_tests.rs` içindeki 2 başarısız test (`download_single_stream` 403/Range davranışı) düzeltildi; `execute_download_with_control` iptal desteği, HLS `#EXT-X-MEDIA:TYPE=AUDIO` / `#EXT-X-MAP` byterange ve `direct_http` RFC 5987 / HTML5 `<audio>`/`<source>` çıkarımı eklendi.
+  - `ruvic` içine saf Rust MPEG-TS probe & PES ses çıkarımı eklendi; eski `ffmpeg` alt süreç arka ucu varsayılan dışı `ffmpeg-backend` özelliğine alındı.
+- **Native Host (`ruvi-native-host`):**
+  - `is_allowed_request_url` SSRF korumasıyla genel HTTP/HTTPS medya URL'lerini de destekleyecek şekilde genişletildi; `Referer`/`Origin`/`User-Agent` iletimi, genel medya probe/dönüştürme ve aktif iş iptali (`cancel`) eklendi.
+- **RuviTube Studio v2.8.0 (MV3 Chromium Eklentisi):**
+  - `ruvitube/extension/` özgün koyu temalı arayüzle (`popup.html`, `popup.css`, `popup.js`) yeniden tasarlandı; `media-probe.js` + `page-media.js` + `webRequest` ile genel tarayıcı medya yakalama, YouTube Video/Ses modları, ardışık indirme kuyruğu, iptal ve DRM engelleme eklendi.
+- **Doğrulama:**
+  - `scripts/verify-all.ps1`: **21/21 PASS** (4 crate: `ruvid` 125, `ruvic` 79, `ruvi-native-host` 35, `ruvi-gui` 7 — toplam **246/246** test).
+  - `node ruvitube/tests/extension.e2e.mjs`: gerçek Chromium + `NativeHost.exe` ile tüm 6 adım **PASS**; ayrıca canlı YouTube (`jNQXAC9IVRw`) tarayıcı üzerinden MP4 (360p) ve MP3 (192kbps) indirilip `ruvic.exe probe` ile doğrulandı.
+  - `ruvitube/bin/` release ikilileri (`ruvid.exe`, `ruvic.exe`, `NativeHost.exe`) güncellendi.

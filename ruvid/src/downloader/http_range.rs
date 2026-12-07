@@ -19,7 +19,7 @@ use crate::error::{RuviError, RuviResult};
 use crate::resolver::direct_http::probe_http_resource;
 use crate::resolver::{ResolveContext, validate_url_security};
 use crate::storage::{DownloadCheckpoint, checkpoint_path_for, commit_part_file, part_file_path};
-use crate::telemetry::DownloadProgress;
+use crate::telemetry::{AttemptBytesGuard, DownloadProgress};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ChunkRange {
@@ -137,6 +137,49 @@ pub struct DirectDownloadStats {
     pub chunks_resumed: usize,
 }
 
+pub(crate) async fn select_cancel<T, F>(cancel: &CancellationToken, fut: F) -> RuviResult<T>
+where
+    F: std::future::Future<Output = RuviResult<T>>,
+{
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(RuviError::Cancelled("download cancelled".to_string())),
+        res = fut => res,
+    }
+}
+
+pub(crate) async fn select_cancel_retryable<T, F>(
+    cancel: &CancellationToken,
+    fut: F,
+) -> Result<T, RetryableError>
+where
+    F: std::future::Future<Output = Result<T, RetryableError>>,
+{
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(RetryableError::Permanent(RuviError::Cancelled(
+            "download cancelled".to_string(),
+        ))),
+        res = fut => res,
+    }
+}
+
+pub(crate) async fn select_cancel_unit<T, F>(
+    cancel: &CancellationToken,
+    fut: F,
+) -> Result<T, RetryableError>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(RetryableError::Permanent(RuviError::Cancelled(
+            "download cancelled".to_string(),
+        ))),
+        res = fut => Ok(res),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn download_direct_http(
     ctx: &ResolveContext,
@@ -150,6 +193,10 @@ pub async fn download_direct_http(
     limiter: &RateLimiter,
     cancel: &CancellationToken,
 ) -> RuviResult<DirectDownloadStats> {
+    if cancel.is_cancelled() {
+        return Err(RuviError::Cancelled("download cancelled".to_string()));
+    }
+
     if plan.to_stdout {
         let bytes = stream_to_stdout(
             ctx,
@@ -172,19 +219,34 @@ pub async fn download_direct_http(
     let part_path = part_file_path(&plan.output_path);
     let ckpt_path = checkpoint_path_for(&part_path);
 
-    let (resolved_url, total_bytes, accept_ranges, etag, last_modified) = if total_bytes.is_none()
-        && let Ok(meta) = probe_http_resource(ctx, url).await
-    {
-        if let Some(t) = meta.total_bytes {
-            progress.set_total(t);
+    let (resolved_url, total_bytes, accept_ranges, etag, last_modified) = if total_bytes.is_none() {
+        let probe_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(RuviError::Cancelled("download cancelled".to_string()));
+            }
+            res = probe_http_resource(ctx, url) => res,
+        };
+        if let Ok(meta) = probe_res {
+            if let Some(t) = meta.total_bytes {
+                progress.set_total(t);
+            }
+            (
+                meta.final_url.to_string(),
+                meta.total_bytes,
+                meta.accept_ranges || accept_ranges,
+                etag.or(meta.etag),
+                last_modified.or(meta.last_modified),
+            )
+        } else {
+            (
+                url.to_string(),
+                total_bytes,
+                accept_ranges,
+                etag,
+                last_modified,
+            )
         }
-        (
-            meta.final_url.to_string(),
-            meta.total_bytes,
-            meta.accept_ranges || accept_ranges,
-            etag.or(meta.etag),
-            last_modified.or(meta.last_modified),
-        )
     } else {
         if let Some(t) = total_bytes {
             progress.set_total(t);
@@ -199,9 +261,21 @@ pub async fn download_direct_http(
     };
     let url = &resolved_url;
 
-    let can_parallel_range = accept_ranges && total_bytes.is_some_and(|t| t >= 16 * 1024);
+    // Signed googlevideo CDN URLs always honour byte ranges even when the resolver
+    // did not report `Accept-Ranges`. Treating them as non-rangeable forced even
+    // small audio through the single-stream path, which used to omit the `Range`
+    // header and therefore received HTTP 403 on `rqh=1` signed URLs.
+    let is_ephemeral_url = is_ephemeral_signed_url(url);
+    let can_parallel_range =
+        total_bytes.is_some_and(|t| t >= 16 * 1024) && (accept_ranges || is_ephemeral_url);
+    let is_svpuc = url.contains("svpuc=1");
+    let is_audio_stream = plan.stream.kind == crate::domain::stream::StreamKind::Audio;
+    let is_small_audio = is_audio_stream && total_bytes.is_some_and(|t| t <= 8 * 1024 * 1024);
+    let force_single_stream = !can_parallel_range
+        || is_small_audio
+        || (is_svpuc && (is_audio_stream || total_bytes.is_some_and(|t| t <= 8 * 1024 * 1024)));
 
-    if !can_parallel_range {
+    if force_single_stream {
         if !plan.resume {
             let _ = std::fs::remove_file(&part_path);
             let _ = std::fs::remove_file(&ckpt_path);
@@ -225,11 +299,7 @@ pub async fn download_direct_http(
     // YouTube iOS/Android `svpuc=1` signed streams reject concurrent out-of-order range bursts
     // from the same IP with HTTP 403; use sequential keep-alive chunks (1 worker) on `svpuc=1`
     // while keeping full `--jobs` concurrency for standard HTTP, DASH, and AndroidVR streams.
-    let effective_jobs = if url.contains("svpuc=1") {
-        1
-    } else {
-        plan.jobs.max(1)
-    };
+    let effective_jobs = if is_svpuc { 1 } else { plan.jobs.max(1) };
     let chunks = plan_chunks_for_url(total, effective_jobs, is_ephemeral);
     let chunks_total = chunks.len();
     let chunk_size = chunks.first().map(|c| c.len()).unwrap_or(total);
@@ -336,9 +406,16 @@ pub async fn download_direct_http(
                         .await?;
                 }
                 Err(ChunkResultError::ServerIgnoredRange) => {
+                    ctx.emit_stage(
+                        "fallback",
+                        "Server ignored Range header (200 OK); switching to single-stream download",
+                        None,
+                    );
                     let _ = std::fs::remove_file(&part_path);
                     let _ = std::fs::remove_file(&ckpt_path);
-                    progress.set_initial(0);
+                    if already_bytes > 0 {
+                        progress.set_initial(0);
+                    }
                     return download_single_stream(
                         ctx,
                         plan,
@@ -352,13 +429,51 @@ pub async fn download_direct_http(
                     )
                     .await;
                 }
-                Err(ChunkResultError::Fatal(err)) => return Err(err),
+                Err(ChunkResultError::ForbiddenAtStart(_)) if is_svpuc || is_ephemeral => {
+                    // Signed CDN streams can reject concurrent out-of-order range
+                    // bursts (svpuc=1) or a specific chunk boundary with HTTP 403.
+                    // Fall back to the ranged single-stream path instead of failing
+                    // the whole download.
+                    ctx.emit_stage(
+                        "fallback",
+                        format!(
+                            "Range chunk 0 returned HTTP 403 for {}; falling back to ranged single-stream download",
+                            redact_sensitive_url(url)
+                        ),
+                        None,
+                    );
+                    let _ = std::fs::remove_file(&part_path);
+                    let _ = std::fs::remove_file(&ckpt_path);
+                    if already_bytes > 0 {
+                        progress.set_initial(0);
+                    }
+                    return download_single_stream(
+                        ctx,
+                        plan,
+                        url,
+                        total_bytes,
+                        &part_path,
+                        &ckpt_path,
+                        progress,
+                        limiter,
+                        cancel,
+                    )
+                    .await;
+                }
+                Err(ChunkResultError::ForbiddenAtStart(err))
+                | Err(ChunkResultError::Fatal(err)) => {
+                    return Err(err);
+                }
             }
         }
 
         let mut join_set = JoinSet::new();
         for chunk in iter {
-            let permit = scheduler.acquire().await?;
+            if cancel.is_cancelled() {
+                join_set.abort_all();
+                return Err(RuviError::Cancelled("download cancelled".to_string()));
+            }
+            let permit = select_cancel(cancel, scheduler.acquire()).await?;
             let ctx_c = ctx.clone();
             let url_c = url.to_string();
             let limiter_c = limiter.clone();
@@ -386,15 +501,25 @@ pub async fn download_direct_http(
                     ChunkResultError::ServerIgnoredRange => RuviError::Network(
                         "server unexpectedly returned 200 instead of 206 mid-transfer".to_string(),
                     ),
-                    ChunkResultError::Fatal(err) => err,
+                    ChunkResultError::ForbiddenAtStart(err) | ChunkResultError::Fatal(err) => err,
                 })?;
 
                 write_chunk_and_checkpoint(&file_c, &ckpt_c, &ckpt_path_c, chunk, &data).await
             });
         }
 
-        while let Some(res) = join_set.join_next().await {
-            res.map_err(|err| RuviError::General(format!("chunk worker panicked: {err}")))??;
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    join_set.abort_all();
+                    return Err(RuviError::Cancelled("download cancelled".to_string()));
+                }
+                next = join_set.join_next() => {
+                    let Some(res) = next else { break; };
+                    res.map_err(|err| RuviError::General(format!("chunk worker panicked: {err}")))??;
+                }
+            }
         }
     }
 
@@ -416,6 +541,7 @@ pub async fn download_direct_http(
 
 enum ChunkResultError {
     ServerIgnoredRange,
+    ForbiddenAtStart(RuviError),
     Fatal(RuviError),
 }
 
@@ -432,13 +558,17 @@ async fn download_one_chunk(
 ) -> Result<Vec<u8>, ChunkResultError> {
     let range_header = format!("bytes={}-{}", chunk.start, chunk.end);
     let expected_len = chunk.len() as usize;
+    let chunk0_forbidden = std::sync::atomic::AtomicBool::new(false);
     let res = run_with_retry(retry_count, cancel, || {
         let range_val = range_header.clone();
+        let chunk0_flag = &chunk0_forbidden;
         async move {
             let parsed = ctx.validate_url(url).map_err(RetryableError::Permanent)?;
-            let (resp, final_url) = ctx
-                .get_with_range_following_redirects(&parsed, &range_val)
-                .await?;
+            let (resp, final_url) = select_cancel_retryable(
+                cancel,
+                ctx.get_with_range_following_redirects(&parsed, &range_val),
+            )
+            .await?;
 
             let status = resp.status();
             if status == StatusCode::OK {
@@ -447,11 +577,19 @@ async fn download_one_chunk(
                 )));
             }
             if status != StatusCode::PARTIAL_CONTENT {
-                if status == StatusCode::FORBIDDEN && is_ephemeral_signed_url(final_url.as_str()) {
-                    return Err(RetryableError::Transient(RuviError::Network(format!(
-                        "HTTP 403 for {}",
-                        redact_sensitive_url(final_url.as_str())
-                    ))));
+                if status == StatusCode::FORBIDDEN {
+                    ctx.emit_stage(
+                        "http_status",
+                        format!(
+                            "HTTP 403 on chunk {} for {}",
+                            chunk.index,
+                            redact_sensitive_url(final_url.as_str())
+                        ),
+                        None,
+                    );
+                    if chunk.index == 0 {
+                        chunk0_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 return Err(RetryableError::from_status(status, final_url.as_str()));
             }
@@ -482,16 +620,12 @@ async fn download_one_chunk(
             }
 
             let mut buf = Vec::with_capacity(expected_len);
+            let mut attempt_guard = AttemptBytesGuard::new(progress);
             let mut stream = resp.bytes_stream();
-            while let Some(item) = stream.next().await {
-                if cancel.is_cancelled() {
-                    return Err(RetryableError::Permanent(RuviError::Cancelled(
-                        "download cancelled".to_string(),
-                    )));
-                }
+            while let Some(item) = select_cancel_unit(cancel, stream.next()).await? {
                 let bytes = item.map_err(RetryableError::from_reqwest)?;
-                limiter.acquire(bytes.len()).await;
-                progress.inc(bytes.len() as u64);
+                select_cancel_unit(cancel, limiter.acquire(bytes.len())).await?;
+                attempt_guard.add(bytes.len() as u64);
                 buf.extend_from_slice(&bytes);
             }
 
@@ -503,6 +637,7 @@ async fn download_one_chunk(
                 ))));
             }
 
+            attempt_guard.commit();
             Ok(buf)
         }
     })
@@ -512,6 +647,9 @@ async fn download_one_chunk(
         Ok(buf) => Ok(buf),
         Err(RuviError::Integrity(msg)) if msg == "SERVER_IGNORED_RANGE" => {
             Err(ChunkResultError::ServerIgnoredRange)
+        }
+        Err(err) if chunk0_forbidden.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(ChunkResultError::ForbiddenAtStart(err))
         }
         Err(err) => Err(ChunkResultError::Fatal(err)),
     }
@@ -555,12 +693,20 @@ async fn download_single_stream(
         let part_p = part_owned.clone();
         async move {
             let parsed = ctx.validate_url(url).map_err(RetryableError::Permanent)?;
-            let resp = ctx
-                .client
-                .get(parsed)
-                .send()
-                .await
-                .map_err(RetryableError::from_reqwest)?;
+            let mut req = ctx.client.get(parsed);
+            // Signed non-svpuc YouTube CDN / rqh=1 URLs require a Range header to avoid HTTP 403;
+            // svpuc=1 and plain direct HTTP single-stream downloads must send one plain GET.
+            if !url.contains("svpuc=1") && (is_ephemeral_signed_url(url) || url.contains("rqh=1")) {
+                let range_spec = match expected_total {
+                    Some(t) if t > 0 => format!("bytes=0-{}", t - 1),
+                    _ => "bytes=0-".to_string(),
+                };
+                req = req.header(reqwest::header::RANGE, range_spec);
+            }
+            let resp = select_cancel_retryable(cancel, async {
+                req.send().await.map_err(RetryableError::from_reqwest)
+            })
+            .await?;
 
             let final_url = resp.url().clone();
             validate_url_security(&final_url, ctx.allow_private_net)
@@ -568,10 +714,28 @@ async fn download_single_stream(
 
             let status = resp.status();
             if !status.is_success() {
+                if status == StatusCode::FORBIDDEN {
+                    ctx.emit_stage(
+                        "http_status",
+                        format!("HTTP 403 for {}", redact_sensitive_url(final_url.as_str())),
+                        None,
+                    );
+                }
                 return Err(RetryableError::from_status(status, final_url.as_str()));
             }
 
-            let resp_content_len = resp.content_length();
+            // With `206 Partial Content` the reported Content-Length is only the
+            // requested range, so derive the real total from `Content-Range`.
+            let resp_content_len = if status == StatusCode::PARTIAL_CONTENT {
+                resp.headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_header)
+                    .and_then(|(start, end, total)| total.or(Some(end + 1 - start)))
+                    .or_else(|| resp.content_length())
+            } else {
+                resp.content_length()
+            };
             if let Some(cl) = resp_content_len {
                 progress.set_total(cl);
             }
@@ -603,19 +767,15 @@ async fn download_single_stream(
                 .map_err(|err| RetryableError::Permanent(RuviError::Io(err)))?;
 
             let mut written = 0u64;
+            let mut attempt_guard = AttemptBytesGuard::new(progress);
             let mut stream = resp.bytes_stream();
-            while let Some(item) = stream.next().await {
-                if cancel.is_cancelled() {
-                    return Err(RetryableError::Permanent(RuviError::Cancelled(
-                        "download cancelled".to_string(),
-                    )));
-                }
+            while let Some(item) = select_cancel_unit(cancel, stream.next()).await? {
                 let bytes = item.map_err(RetryableError::from_reqwest)?;
-                limiter.acquire(bytes.len()).await;
+                select_cancel_unit(cancel, limiter.acquire(bytes.len())).await?;
                 file.write_all(&bytes)
                     .map_err(|err| RetryableError::Permanent(RuviError::Io(err)))?;
                 written += bytes.len() as u64;
-                progress.inc(bytes.len() as u64);
+                attempt_guard.add(bytes.len() as u64);
             }
             file.flush()
                 .map_err(|err| RetryableError::Permanent(RuviError::Io(err)))?;
@@ -626,6 +786,7 @@ async fn download_single_stream(
                     "downloaded byte count mismatch: expected {cl} bytes, got {written} bytes"
                 ))));
             }
+            attempt_guard.commit();
             Ok(written)
         }
     })
@@ -660,12 +821,14 @@ async fn stream_to_stdout(
     use std::io::Write;
     run_with_retry(retry_count, cancel, || async move {
         let parsed = ctx.validate_url(url).map_err(RetryableError::Permanent)?;
-        let resp = ctx
-            .client
-            .get(parsed)
-            .send()
-            .await
-            .map_err(RetryableError::from_reqwest)?;
+        let resp = select_cancel_retryable(cancel, async {
+            ctx.client
+                .get(parsed)
+                .send()
+                .await
+                .map_err(RetryableError::from_reqwest)
+        })
+        .await?;
         let final_url = resp.url().clone();
         validate_url_security(&final_url, ctx.allow_private_net)
             .map_err(RetryableError::Permanent)?;
@@ -686,15 +849,11 @@ async fn stream_to_stdout(
         }
 
         let mut written = 0u64;
+        let mut attempt_guard = AttemptBytesGuard::new(progress);
         let mut stream = resp.bytes_stream();
-        while let Some(item) = stream.next().await {
-            if cancel.is_cancelled() {
-                return Err(RetryableError::Permanent(RuviError::Cancelled(
-                    "download cancelled".to_string(),
-                )));
-            }
+        while let Some(item) = select_cancel_unit(cancel, stream.next()).await? {
             let bytes = item.map_err(RetryableError::from_reqwest)?;
-            limiter.acquire(bytes.len()).await;
+            select_cancel_unit(cancel, limiter.acquire(bytes.len())).await?;
             {
                 let mut stdout = std::io::stdout().lock();
                 stdout
@@ -705,7 +864,7 @@ async fn stream_to_stdout(
                     .map_err(|err| RetryableError::Permanent(RuviError::Io(err)))?;
             }
             written += bytes.len() as u64;
-            progress.inc(bytes.len() as u64);
+            attempt_guard.add(bytes.len() as u64);
         }
         if let Some(expected) = expected_total.or(resp_content_len)
             && written != expected
@@ -714,6 +873,7 @@ async fn stream_to_stdout(
                 "downloaded byte count mismatch: expected {expected} bytes, got {written} bytes"
             ))));
         }
+        attempt_guard.commit();
         Ok(written)
     })
     .await

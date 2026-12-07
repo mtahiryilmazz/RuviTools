@@ -11,7 +11,9 @@ use tokio_util::sync::CancellationToken;
 use crate::assembly::segment_join::join_segments_in_order;
 use crate::domain::download_job::DownloadPlan;
 use crate::domain::stream::MediaSegment;
-use crate::downloader::http_range::DirectDownloadStats;
+use crate::downloader::http_range::{
+    DirectDownloadStats, select_cancel, select_cancel_retryable, select_cancel_unit,
+};
 use crate::downloader::retry::{RetryableError, run_with_retry};
 use crate::downloader::scheduler::DownloadScheduler;
 use crate::downloader::throttle::RateLimiter;
@@ -19,7 +21,7 @@ use crate::error::{RuviError, RuviResult};
 use crate::resolver::hls::fetch_and_parse_media_playlist;
 use crate::resolver::{ResolveContext, validate_url_security};
 use crate::storage::{DownloadCheckpoint, commit_part_file, part_file_path, segment_temp_dir};
-use crate::telemetry::DownloadProgress;
+use crate::telemetry::{AttemptBytesGuard, DownloadProgress};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn download_segmented_stream(
@@ -33,9 +35,19 @@ pub async fn download_segmented_stream(
     limiter: &RateLimiter,
     cancel: &CancellationToken,
 ) -> RuviResult<DirectDownloadStats> {
+    if cancel.is_cancelled() {
+        return Err(RuviError::Cancelled("download cancelled".to_string()));
+    }
+
+    let mut init_byte_range = plan.stream.init_byte_range;
     if is_hls && segments.is_empty() {
-        let parsed = fetch_and_parse_media_playlist(ctx, source_manifest_url).await?;
+        let parsed = select_cancel(
+            cancel,
+            fetch_and_parse_media_playlist(ctx, source_manifest_url),
+        )
+        .await?;
         init_segment_url = parsed.init_segment_url;
+        init_byte_range = parsed.init_byte_range;
         segments = parsed.segments;
     }
 
@@ -81,7 +93,7 @@ pub async fn download_segmented_stream(
         let bytes = fetch_segment_bytes(
             ctx,
             init_url,
-            None,
+            init_byte_range,
             plan.retry_count,
             limiter,
             progress,
@@ -107,7 +119,11 @@ pub async fn download_segmented_stream(
         let mut join_set = JoinSet::new();
 
         for seg in pending {
-            let permit = scheduler.acquire().await?;
+            if cancel.is_cancelled() {
+                join_set.abort_all();
+                return Err(RuviError::Cancelled("download cancelled".to_string()));
+            }
+            let permit = select_cancel(cancel, scheduler.acquire()).await?;
             let ctx_c = ctx.clone();
             let seg_dir_c = seg_dir.clone();
             let ckpt_c = ckpt_arc.clone();
@@ -141,8 +157,18 @@ pub async fn download_segmented_stream(
             });
         }
 
-        while let Some(res) = join_set.join_next().await {
-            res.map_err(|err| RuviError::General(format!("segment worker panicked: {err}")))??;
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    join_set.abort_all();
+                    return Err(RuviError::Cancelled("download cancelled".to_string()));
+                }
+                next = join_set.join_next() => {
+                    let Some(res) = next else { break; };
+                    res.map_err(|err| RuviError::General(format!("segment worker panicked: {err}")))??;
+                }
+            }
         }
     }
 
@@ -193,7 +219,10 @@ pub async fn fetch_segment_bytes(
             req = req.header(RANGE, format!("bytes={}-{}", br.offset, end));
         }
 
-        let resp = req.send().await.map_err(RetryableError::from_reqwest)?;
+        let resp = select_cancel_retryable(cancel, async {
+            req.send().await.map_err(RetryableError::from_reqwest)
+        })
+        .await?;
         let final_url = resp.url().clone();
         validate_url_security(&final_url, ctx.allow_private_net)
             .map_err(RetryableError::Permanent)?;
@@ -226,16 +255,12 @@ pub async fn fetch_segment_bytes(
 
         let resp_content_len = resp.content_length();
         let mut buf = Vec::new();
+        let mut attempt_guard = AttemptBytesGuard::new(progress);
         let mut stream = resp.bytes_stream();
-        while let Some(item) = stream.next().await {
-            if cancel.is_cancelled() {
-                return Err(RetryableError::Permanent(RuviError::Cancelled(
-                    "download cancelled".to_string(),
-                )));
-            }
+        while let Some(item) = select_cancel_unit(cancel, stream.next()).await? {
             let chunk = item.map_err(RetryableError::from_reqwest)?;
-            limiter.acquire(chunk.len()).await;
-            progress.inc(chunk.len() as u64);
+            select_cancel_unit(cancel, limiter.acquire(chunk.len())).await?;
+            attempt_guard.add(chunk.len() as u64);
             buf.extend_from_slice(&chunk);
         }
 
@@ -270,6 +295,7 @@ pub async fn fetch_segment_bytes(
                         buf.len()
                     ))));
                 }
+                attempt_guard.commit();
                 return Ok(buf[start..end].to_vec());
             } else if buf.len() as u64 != br.length {
                 return Err(RetryableError::Permanent(RuviError::Integrity(format!(
@@ -280,6 +306,7 @@ pub async fn fetch_segment_bytes(
             }
         }
 
+        attempt_guard.commit();
         Ok(buf)
     })
     .await

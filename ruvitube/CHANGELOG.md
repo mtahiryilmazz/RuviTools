@@ -1,6 +1,35 @@
 # Changelog
-
 Tüm önemli değişiklikler bu dosyada tutulur. Biçim: [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/), sürümleme: SemVer.
+
+## [2.8.0] — 2026-12-07
+
+### Eklendi
+- **Yeniden Tasarlanan RuviTube Studio MV3 Arayüzü:** Özgün koyu temalı popup (`popup.html`, `popup.css`, `popup.js`); aktif sekmede yakalanan medyaları listeleme, YouTube Video/Ses modları, doğrudan URL indirme çekmecesi, canlı kuyruk ilerlemesi, indirme ortasında iptal ve DRM algılama uyarısı.
+- **Genel Tarayıcı Medya Yakalama:** Pasif `MAIN`-world manifest/DRM gözlemcisi (`media-probe.js` + `page-media.js`) ve `webRequest` sekme bazlı yakalama (`HLS .m3u8`, `DASH .mpd`, `MP4`, `WAV`, `M4A`, `VTT`/altyazı) doğrudan `NativeHost.exe` üzerinden indirilir ve MP3/M4A/WAV'a dönüştürülür.
+- **Native Host Genel Medya Yönlendirmesi & İptal:** `ruvi-native-host` YouTube dışındaki genel HTTP/HTTPS medya adreslerini SSRF korumasıyla destekler, `Referer`/`Origin`/`User-Agent` başlıklarını iletir ve aktif işleri iptal edebilir.
+- **Saf Rust Motor İyileştirmeleri (`ruvid` & `ruvic`):** `ruvid` remux/trim işlemlerini harici ikili başlatmadan doğrudan `ruvic` kütüphanesi içinde yürütür; `ruvic` saf Rust MPEG-TS probe ve PES ses çıkarımı eklendi; eski `ffmpeg-backend` varsayılan dışı opt-in özelliğe alındı; HLS `#EXT-X-MEDIA:TYPE=AUDIO`, `#EXT-X-MAP` byterange ve `direct_http` RFC 5987 / HTML5 `<audio>`/`<source>` desteği genişletildi.
+- **Otomatik Chromium MV3 + NativeHost E2E Test Paketi:** `ruvitube/tests/extension.e2e.mjs` (genel medya yakalama, MP4, WAV→MP3, YouTube kontrolleri, 3 ardışık indirme, iptal ve DRM koruması).
+
+### Düzeltildi
+- `ruvid` içindeki 2 başarısız `m1_403_and_telemetry_tests.rs` testi (`download_single_stream` Range/403 davranışı) giderildi.
+- `ruvi-gui/Cargo.lock` dosyasındaki yarım kalmış TOML satırı yenilendi; 4 crate'in tamamı (`verify-all.ps1` 21/21, 246/246 test) sıfır hatayla geçiyor.
+
+## [2.7.0] — 2026-11-25
+
+### Eklendi
+- YouTube oynatma listeleri için MP4 veya MP3 toplu indirme; mevcut RuviTube kuyruğu kullanılır ve bir listeden en fazla 100 video sıraya eklenir.
+- Native Host yalnızca YouTube playlist adreslerini kabul ederek mevcut Rust playlist ayrıştırıcısını çağırır. Eski Native Host sürümünde yeniden All-in-One kurulum uyarısı gösterilir.
+- Eklenti 2.7.0, Native Host 2.2.0.
+
+## [2.6.0] — 2026-11-25
+
+### Düzeltildi
+- MP3/WAV dönüştürme ilerlemesi native host üzerinden eklentiye aktarılır; uzun dönüşümler boyunca durum ve ilerleme görünür kalır.
+- GitHub sürüm denetimi hem `main` manifestini hem yayımlanmış son Release'i karşılaştırır; yeni sürüm bulunduğunda masaüstü bildirimi gösterir.
+- NativeHost, yalnızca RuviTools GitHub adreslerinden gelen ZIP'i doğrular, unpacked eklenti klasörünü yedekleyerek değiştirir ve başarıdan sonra eklentiyi yeniden yükler.
+- Release paketi yoksa `main` kaynak arşivi kullanılır; All-in-One kurucusu güncelleme PowerShell yardımcısını NativeHost yanına kurar.
+- Sürüm denetimi için `alarms`, `notifications`, `api.github.com` ve `raw.githubusercontent.com` izinleri eklendi.
+- Release paketleyici eklenti ZIP adlarını manifest sürümünden üretir; All-in-One kurucusu yeni eklenti paketini indirir.
 
 ## [1.2.0] — 2026-11-13
 

@@ -7,11 +7,13 @@ use crate::error::{RuviError, RuviResult};
 use crate::resolver::ResolveContext;
 
 const ANDROID_USER_AGENT: &str = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip";
-const ANDROID_VR_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const ANDROID_VR_USER_AGENT: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const IOS_USER_AGENT: &str =
     "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const TV_EMBED_USER_AGENT: &str = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 const WATCH_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+pub const INNERTUBE_PROFILE_COUNT: usize = 5;
 
 pub fn is_youtube_url(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
@@ -69,6 +71,19 @@ pub async fn resolve_youtube_from_html_skipping(
     html: &str,
     skip_profiles: usize,
 ) -> RuviResult<Option<MediaSource>> {
+    resolve_youtube_from_html_for_spec(ctx, raw_url, final_url, html, "best", None, skip_profiles)
+        .await
+}
+
+pub async fn resolve_youtube_from_html_for_spec(
+    ctx: &ResolveContext,
+    raw_url: &str,
+    final_url: &Url,
+    html: &str,
+    format_spec: &str,
+    audio_lang: Option<&str>,
+    skip_profiles: usize,
+) -> RuviResult<Option<MediaSource>> {
     let parsed_raw = ctx.validate_url(raw_url).ok();
     let is_yt = is_youtube_url(final_url)
         || parsed_raw.as_ref().is_some_and(is_youtube_url)
@@ -100,7 +115,8 @@ pub async fn resolve_youtube_from_html_skipping(
                 InnertubeClient::AndroidVr,
                 InnertubeClient::Ios,
                 InnertubeClient::Android,
-                InnertubeClient::TvEmbedded,
+                InnertubeClient::WebEmbedded,
+                InnertubeClient::TvHtml5,
             ];
             let mut playable_sources: Vec<(InnertubeClient, MediaSource)> = Vec::new();
             for profile in profiles {
@@ -115,34 +131,56 @@ pub async fn resolve_youtube_from_html_skipping(
                         Some(profile.user_agent()),
                     )
                 {
-                    // Fast path: on primary attempt (skip_profiles == 0), return AndroidVr
-                    // immediately without extra network probes; for svpuc=1 fallback profiles
-                    // (Ios / Android), verify bytes=0-0 is not 403 so blocked WAN routes fail fast.
-                    if skip_profiles == 0 && profile == InnertubeClient::AndroidVr {
-                        return Ok(Some(source));
-                    }
                     playable_sources.push((profile, source));
                 }
             }
             if !playable_sources.is_empty() {
-                let start_idx = skip_profiles % playable_sources.len();
-                for offset in 0..playable_sources.len() {
-                    let idx = (start_idx + offset) % playable_sources.len();
-                    let (profile, ref source) = playable_sources[idx];
-                    if probe_stream_not_forbidden(ctx, source, profile.user_agent()).await {
+                if skip_profiles >= playable_sources.len() {
+                    return Err(RuviError::Network(
+                        "HTTP 403: all Innertube client profiles exhausted".to_string(),
+                    ));
+                }
+                for (profile, source) in playable_sources.iter().skip(skip_profiles) {
+                    ctx.emit_stage(
+                        "client_select",
+                        format!(
+                            "Innertube client {} ({})",
+                            profile.client_name(),
+                            profile.client_version()
+                        ),
+                        None,
+                    );
+                    if probe_stream_not_forbidden_for_spec(
+                        ctx,
+                        source,
+                        profile.user_agent(),
+                        format_spec,
+                        audio_lang,
+                    )
+                    .await
+                    {
                         return Ok(Some(source.clone()));
                     }
+                    ctx.emit_stage(
+                        "http_status",
+                        format!(
+                            "Stream probe HTTP 403/401 for Innertube client {}",
+                            profile.client_name()
+                        ),
+                        None,
+                    );
                 }
                 let is_loopback = final_url.host_str().is_some_and(|h| {
                     h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
                 });
-                if !is_loopback {
+                let probe_loopback = std::env::var("RUVID_PROBE_LOOPBACK").as_deref() == Ok("1");
+                if !is_loopback || probe_loopback {
                     return Err(RuviError::Network(
                         "HTTP 403: all Innertube stream probes forbidden on current network route"
                             .to_string(),
                     ));
                 }
-                return Ok(Some(playable_sources.swap_remove(start_idx).1));
+                return Ok(Some(playable_sources.swap_remove(skip_profiles).1));
             }
         }
     }
@@ -168,6 +206,16 @@ pub async fn resolve_youtube_url_skipping(
     raw_url: &str,
     skip_profiles: usize,
 ) -> RuviResult<MediaSource> {
+    resolve_youtube_url_for_spec(ctx, raw_url, "best", None, skip_profiles).await
+}
+
+pub async fn resolve_youtube_url_for_spec(
+    ctx: &ResolveContext,
+    raw_url: &str,
+    format_spec: &str,
+    audio_lang: Option<&str>,
+    skip_profiles: usize,
+) -> RuviResult<MediaSource> {
     let parsed = ctx.validate_url(raw_url)?;
     let is_loopback = parsed
         .host_str()
@@ -175,19 +223,36 @@ pub async fn resolve_youtube_url_skipping(
 
     // Fast path for real YouTube URLs: query Innertube `/youtubei/v1/player` directly by video_id
     // without downloading the ~850 KB desktop watch HTML page first (~1000ms saved).
-    if !is_loopback
-        && is_youtube_url(&parsed)
-        && extract_video_id(&parsed).is_some()
-        && let Ok(Some(source)) =
-            resolve_youtube_from_html_skipping(ctx, raw_url, &parsed, "", skip_profiles).await
-    {
-        return Ok(source);
+    if !is_loopback && is_youtube_url(&parsed) && extract_video_id(&parsed).is_some() {
+        match resolve_youtube_from_html_for_spec(
+            ctx,
+            raw_url,
+            &parsed,
+            "",
+            format_spec,
+            audio_lang,
+            skip_profiles,
+        )
+        .await
+        {
+            Ok(Some(source)) => return Ok(source),
+            Err(err) if skip_profiles > 0 => return Err(err),
+            Ok(None) | Err(_) => {}
+        }
     }
 
     let (html, final_url, _) = fetch_watch_html(ctx, parsed.as_str()).await?;
 
-    if let Some(source) =
-        resolve_youtube_from_html_skipping(ctx, raw_url, &final_url, &html, skip_profiles).await?
+    if let Some(source) = resolve_youtube_from_html_for_spec(
+        ctx,
+        raw_url,
+        &final_url,
+        &html,
+        format_spec,
+        audio_lang,
+        skip_profiles,
+    )
+    .await?
     {
         return Ok(source);
     }
@@ -211,7 +276,8 @@ async fn probe_single_stream_url(
     let Ok(parsed) = Url::parse(url) else {
         return false;
     };
-    if let Some(host) = parsed.host_str() {
+    let probe_loopback = std::env::var("RUVID_PROBE_LOOPBACK").as_deref() == Ok("1");
+    if !probe_loopback && let Some(host) = parsed.host_str() {
         let lower = host.to_ascii_lowercase();
         if lower == "127.0.0.1" || lower == "localhost" || lower == "::1" {
             return true;
@@ -221,6 +287,7 @@ async fn probe_single_stream_url(
         .client
         .get(parsed)
         .header(reqwest::header::USER_AGENT, user_agent)
+        .header(reqwest::header::ACCEPT, "*/*")
         .header(reqwest::header::RANGE, "bytes=0-0")
         .send()
         .await
@@ -233,11 +300,30 @@ async fn probe_single_stream_url(
     }
 }
 
-async fn probe_stream_not_forbidden(
+async fn probe_stream_not_forbidden_for_spec(
     ctx: &ResolveContext,
     source: &MediaSource,
     user_agent: &str,
+    format_spec: &str,
+    audio_lang: Option<&str>,
 ) -> bool {
+    if let Some((video_candidate, audio_candidate)) =
+        crate::domain::selection::select_stream_pair_with_lang(
+            &source.streams,
+            format_spec,
+            audio_lang,
+        )
+    {
+        return probe_single_stream_url(ctx, Some(video_candidate), user_agent).await
+            && probe_single_stream_url(ctx, Some(audio_candidate), user_agent).await;
+    }
+
+    if let Ok(selected) =
+        crate::domain::selection::select_stream_with_lang(&source.streams, format_spec, audio_lang)
+    {
+        return probe_single_stream_url(ctx, Some(selected), user_agent).await;
+    }
+
     let audio_candidate = source
         .streams
         .iter()
@@ -258,16 +344,57 @@ enum InnertubeClient {
     AndroidVr,
     Ios,
     Android,
-    TvEmbedded,
+    WebEmbedded,
+    TvHtml5,
 }
 
 impl InnertubeClient {
+    fn client_name(self) -> &'static str {
+        match self {
+            Self::AndroidVr => "ANDROID_VR",
+            Self::Ios => "IOS",
+            Self::Android => "ANDROID",
+            Self::WebEmbedded => "WEB_EMBEDDED_PLAYER",
+            Self::TvHtml5 => "TVHTML5",
+        }
+    }
+
+    fn client_id(self) -> &'static str {
+        match self {
+            Self::AndroidVr => "28",
+            Self::Ios => "5",
+            Self::Android => "3",
+            Self::WebEmbedded => "56",
+            Self::TvHtml5 => "7",
+        }
+    }
+
+    fn client_version(self) -> &'static str {
+        match self {
+            Self::AndroidVr => "1.65.10",
+            Self::Ios => "20.10.4",
+            Self::Android => "20.10.38",
+            Self::WebEmbedded => "1.20250310.01.00",
+            Self::TvHtml5 => "7.20250312.16.00",
+        }
+    }
+
     fn user_agent(self) -> &'static str {
         match self {
             Self::AndroidVr => ANDROID_VR_USER_AGENT,
             Self::Ios => IOS_USER_AGENT,
             Self::Android => ANDROID_USER_AGENT,
-            Self::TvEmbedded => TV_EMBED_USER_AGENT,
+            Self::WebEmbedded => WATCH_USER_AGENT,
+            Self::TvHtml5 => TV_EMBED_USER_AGENT,
+        }
+    }
+
+    fn origin_referer(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::WebEmbedded | Self::TvHtml5 => {
+                Some(("https://www.youtube.com", "https://www.youtube.com/"))
+            }
+            _ => None,
         }
     }
 
@@ -275,7 +402,7 @@ impl InnertubeClient {
         let mut client = match self {
             Self::AndroidVr => json!({
                 "clientName": "ANDROID_VR",
-                "clientVersion": "1.60.19",
+                "clientVersion": "1.65.10",
                 "deviceMake": "Oculus",
                 "deviceModel": "Quest 3",
                 "osName": "Android",
@@ -305,9 +432,15 @@ impl InnertubeClient {
                 "hl": "en",
                 "gl": "US"
             }),
-            Self::TvEmbedded => json!({
-                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                "clientVersion": "2.0",
+            Self::WebEmbedded => json!({
+                "clientName": "WEB_EMBEDDED_PLAYER",
+                "clientVersion": "1.20250310.01.00",
+                "hl": "en",
+                "gl": "US"
+            }),
+            Self::TvHtml5 => json!({
+                "clientName": "TVHTML5",
+                "clientVersion": "7.20250312.16.00",
                 "hl": "en",
                 "gl": "US"
             }),
@@ -322,7 +455,7 @@ impl InnertubeClient {
 
     fn third_party(self) -> Option<Value> {
         match self {
-            Self::TvEmbedded => Some(json!({ "embedUrl": "https://www.youtube.com/" })),
+            Self::WebEmbedded => Some(json!({ "embedUrl": "https://www.youtube.com/" })),
             _ => None,
         }
     }
@@ -330,11 +463,21 @@ impl InnertubeClient {
 
 async fn fetch_watch_html(ctx: &ResolveContext, url: &str) -> RuviResult<(String, Url, String)> {
     let parsed = ctx.validate_url(url)?;
-    let resp = ctx
+    let mut req = ctx
         .client
         .get(parsed)
         .header(reqwest::header::USER_AGENT, WATCH_USER_AGENT)
-        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+    if !ctx.custom_headers.contains_key(reqwest::header::ACCEPT) {
+        req = req.header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        );
+    }
+    if !ctx.custom_headers.contains_key("sec-fetch-mode") {
+        req = req.header("sec-fetch-mode", "navigate");
+    }
+    let resp = req
         .send()
         .await
         .map_err(|err| RuviError::Network(format!("YouTube watch request failed: {err}")))?;
@@ -391,8 +534,17 @@ async fn query_innertube_player(
         .client
         .post(api_url.clone())
         .header(reqwest::header::USER_AGENT, profile.user_agent())
+        .header(reqwest::header::ACCEPT, "*/*")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header("X-YouTube-Client-Name", profile.client_id())
+        .header("X-YouTube-Client-Version", profile.client_version())
         .json(&payload);
+
+    if let Some((origin, referer)) = profile.origin_referer() {
+        req = req
+            .header(reqwest::header::ORIGIN, origin)
+            .header(reqwest::header::REFERER, referer);
+    }
 
     if let Some(vd) = visitor_data {
         req = req.header("X-Goog-Visitor-Id", vd);
@@ -522,6 +674,7 @@ pub fn parse_player_response_json(
             codecs: None,
             frame_rate: None,
             language: None,
+            init_byte_range: None,
             payload: StreamPayload::Hls {
                 playlist_url: joined,
                 init_segment_url: None,
@@ -681,6 +834,7 @@ fn parse_player_format(
             .and_then(Value::as_u64)
             .map(|f| f.to_string()),
         language: extract_audio_language(fmt),
+        init_byte_range: None,
         payload: StreamPayload::DirectHttp {
             url: joined,
             total_bytes,
@@ -1146,21 +1300,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_innertube_clients_omit_visitor_data_by_default_and_include_tv_third_party() {
+    fn test_innertube_clients_omit_visitor_data_by_default_and_include_web_third_party() {
         let vr = InnertubeClient::AndroidVr.client_context(None);
         assert_eq!(vr["clientName"], "ANDROID_VR");
+        assert_eq!(vr["clientVersion"], "1.65.10");
+        assert_eq!(InnertubeClient::AndroidVr.client_id(), "28");
         assert!(vr.get("visitorData").is_none());
 
         let ios = InnertubeClient::Ios.client_context(None);
         assert_eq!(ios["clientName"], "IOS");
+        assert_eq!(InnertubeClient::Ios.client_id(), "5");
         assert!(ios.get("visitorData").is_none());
 
         let android = InnertubeClient::Android.client_context(None);
         assert_eq!(android["clientName"], "ANDROID");
+        assert_eq!(InnertubeClient::Android.client_id(), "3");
         assert!(android.get("visitorData").is_none());
 
-        let tv = InnertubeClient::TvEmbedded.client_context(None);
-        assert_eq!(tv["clientName"], "TVHTML5_SIMPLY_EMBEDDED_PLAYER");
-        assert!(InnertubeClient::TvEmbedded.third_party().is_some());
+        let web_embed = InnertubeClient::WebEmbedded.client_context(None);
+        assert_eq!(web_embed["clientName"], "WEB_EMBEDDED_PLAYER");
+        assert_eq!(InnertubeClient::WebEmbedded.client_id(), "56");
+        assert!(InnertubeClient::WebEmbedded.third_party().is_some());
+        assert!(InnertubeClient::WebEmbedded.origin_referer().is_some());
+
+        let tv = InnertubeClient::TvHtml5.client_context(None);
+        assert_eq!(tv["clientName"], "TVHTML5");
+        assert_eq!(InnertubeClient::TvHtml5.client_id(), "7");
+        assert!(InnertubeClient::TvHtml5.origin_referer().is_some());
     }
 }

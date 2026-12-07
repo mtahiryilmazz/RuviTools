@@ -1,6 +1,6 @@
 [package]
 name = "ruvic"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"
@@ -23,6 +23,8 @@ harness = false
 [features]
 default = []
 mimalloc = ["dep:mimalloc"]
+# Opt-in legacy external ffmpeg subprocess backend (tests/oracles only; never in releases).
+ffmpeg-backend = []
 
 [dependencies]
 async-trait = "0.1"

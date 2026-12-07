@@ -5,7 +5,8 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::native::audio_transcode::{
-    AudioTranscodeOptions, parse_mp3_bitrate_spec, transcode_audio_to_mp3, transcode_audio_to_wav,
+    AudioTranscodeOptions, extract_ts_audio_stream, parse_mp3_bitrate_spec, transcode_audio_to_mp3,
+    transcode_audio_to_wav,
 };
 use crate::backend::native::container_probe::probe_media_file;
 use crate::backend::native::ebml::{
@@ -189,26 +190,7 @@ pub async fn execute_native_plan(
         };
 
         if !real_muxed {
-            // Prefer real lossless interleaving of genuine adaptive sources (DASH fMP4 / WebM).
-            let real_muxed = match plan.container {
-                ContainerFormat::Mp4 | ContainerFormat::Mov | ContainerFormat::M4a => {
-                    crate::backend::native::dual_mux::try_mux_fmp4(
-                        &mut src_file,
-                        &mut sec_file,
-                        &mut out_file,
-                    )?
-                }
-                ContainerFormat::Mkv | ContainerFormat::Webm => {
-                    crate::backend::native::dual_mux::try_mux_webm(
-                        &mut src_file,
-                        &mut sec_file,
-                        &mut out_file,
-                    )?
-                }
-                _ => false,
-            };
-
-            if !real_muxed {
+            {
                 match plan.container {
                     ContainerFormat::Mp4 | ContainerFormat::Mov | ContainerFormat::M4a => {
                         multiplex_mp4_dual_input(
@@ -319,10 +301,41 @@ pub async fn execute_native_plan(
                 duration_ms: start.elapsed().as_millis() as u64,
             });
         }
+        if info.container.format_name == "mpegts" {
+            return Err(RuviError::Unsupported(
+                "HLS (.ts) input contains no decodable audio frames".to_string(),
+            ));
+        }
     }
 
     // GENUINE AUDIO DEMUXING: AAC ADTS
     if plan.operation == OperationKind::ExtractAudio && plan.container == ContainerFormat::Aac {
+        if info.container.format_name == "mpegts" {
+            let extracted = extract_ts_audio_stream(&plan.input, &mut out_file)?;
+            if extracted.frames > 0 && extracted.codec == Some("aac") {
+                out_file.flush()?;
+                emit_tick(progress, effective_duration, 0.75);
+                progress.on_progress(ProgressUpdate {
+                    out_time_us: Some((effective_duration * 1_000_000.0) as u64),
+                    fps: Some(30.0),
+                    speed: Some("native".to_string()),
+                    finished: true,
+                });
+                return Ok(ExecutionReport {
+                    exit_code: 0,
+                    stderr_tail: Vec::new(),
+                    selected_video_encoder: None,
+                    selected_audio_encoder: plan.audio_encoder.clone(),
+                    hwaccel_requested: plan.hwaccel_requested.as_str().to_string(),
+                    hwaccel_used: None,
+                    hwaccel_fallback_reason: None,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+            return Err(RuviError::Unsupported(
+                "HLS (.ts) input contains no extractable AAC ADTS audio frames".to_string(),
+            ));
+        }
         let audio_table_opt = probed
             .track_tables
             .iter()

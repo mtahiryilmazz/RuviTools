@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use tokio_util::sync::CancellationToken;
+pub use tokio_util::sync::CancellationToken;
 
 use crate::assembly::{write_dual_stream_handoff_manifest, write_handoff_manifest};
 use crate::config::RuvidConfig;
@@ -9,7 +9,10 @@ use crate::domain::download_job::{
 };
 use crate::domain::media_manifest::redact_sensitive_url;
 use crate::domain::media_source::{Chapter, SubtitleTrack};
-use crate::domain::selection::{select_stream_pair_with_lang, select_stream_with_lang};
+use crate::domain::selection::{
+    DownloadCandidate, select_download_candidates, select_stream_pair_with_lang,
+    select_stream_with_lang,
+};
 use crate::domain::stream::{MediaStream, StreamPayload};
 use crate::downloader::cancellation::spawn_ctrl_c_listener;
 use crate::downloader::http_range::{DirectDownloadStats, download_direct_http};
@@ -17,10 +20,18 @@ use crate::downloader::segment_worker::download_segmented_stream;
 use crate::downloader::throttle::{RateLimiter, parse_rate_limit};
 use crate::error::{RuviError, RuviResult};
 use crate::resolver::ResolveContext;
-use crate::resolver::platform::youtube::{convert_subtitle_payload, parse_timestamp_seconds};
+use crate::resolver::platform::youtube::{
+    INNERTUBE_PROFILE_COUNT, convert_subtitle_payload, parse_timestamp_seconds,
+};
 use crate::resolver::registry::ResolverRegistry;
-use crate::storage::{ensure_writable_destination, resolve_output_path, sanitize_filename};
-use crate::telemetry::{DownloadProgress, ProgressCallback};
+use crate::storage::{
+    checkpoint_path_for, ensure_writable_destination, part_file_path, resolve_output_path,
+    sanitize_filename, segment_temp_dir,
+};
+use crate::telemetry::{
+    DownloadProgress, DualStreamProgress, ProgressCallback, StageCallback, StageEvent,
+    wrap_monotonic_progress,
+};
 
 pub async fn simulate_download(
     config: &RuvidConfig,
@@ -145,12 +156,23 @@ pub async fn simulate_download(
     })
 }
 
+fn emit_stage(
+    on_stage: &Option<StageCallback>,
+    stage: &str,
+    detail: impl AsRef<str>,
+    percent_hint: Option<u8>,
+) {
+    if let Some(cb) = on_stage {
+        cb(StageEvent::new(stage, detail, percent_hint));
+    }
+}
+
 pub async fn execute_download(
     config: &RuvidConfig,
     job: DownloadJob,
     show_progress: bool,
 ) -> RuviResult<DownloadOutcome> {
-    execute_download_with_progress(config, job, show_progress, None).await
+    execute_download_with_observers(config, job, show_progress, None, None).await
 }
 
 pub async fn execute_download_with_progress(
@@ -159,38 +181,144 @@ pub async fn execute_download_with_progress(
     show_progress: bool,
     on_progress: Option<ProgressCallback>,
 ) -> RuviResult<DownloadOutcome> {
-    let is_yt = url::Url::parse(&job.url)
-        .ok()
-        .is_some_and(|u| crate::resolver::platform::youtube::is_youtube_url(&u));
+    execute_download_with_observers(config, job, show_progress, on_progress, None).await
+}
 
-    let mut last_err =
-        match execute_download_inner(config, job.clone(), show_progress, on_progress.clone(), 0)
-            .await
-        {
-            Ok(outcome) => return Ok(outcome),
-            Err(RuviError::Network(ref msg)) if is_yt && msg.contains("403") => {
-                RuviError::Network(msg.clone())
-            }
-            Err(err) => return Err(err),
-        };
+fn check_cancelled(cancel: Option<&CancellationToken>, phase: &str) -> RuviResult<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(RuviError::Cancelled(format!(
+            "download cancelled ({phase})"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn execute_download_with_observers(
+    config: &RuvidConfig,
+    job: DownloadJob,
+    show_progress: bool,
+    on_progress: Option<ProgressCallback>,
+    on_stage: Option<StageCallback>,
+) -> RuviResult<DownloadOutcome> {
+    execute_download_with_control(config, job, show_progress, on_progress, on_stage, None).await
+}
+
+pub async fn execute_download_with_control(
+    config: &RuvidConfig,
+    job: DownloadJob,
+    show_progress: bool,
+    on_progress: Option<ProgressCallback>,
+    on_stage: Option<StageCallback>,
+    external_cancel: Option<CancellationToken>,
+) -> RuviResult<DownloadOutcome> {
+    check_cancelled(external_cancel.as_ref(), "before start")?;
+    let guarded_progress = on_progress.map(wrap_monotonic_progress);
+    let allow_priv = job.allow_private_net
+        || config.network.allow_private_network
+        || std::env::var("RUVID_ALLOW_PRIVATE_NET").as_deref() == Ok("1");
+    let is_yt = url::Url::parse(&job.url).ok().is_some_and(|u| {
+        crate::resolver::platform::youtube::is_youtube_url(&u)
+            || (allow_priv && u.query_pairs().any(|(k, v)| k == "v" && !v.is_empty()))
+    });
+
+    emit_stage(
+        &on_stage,
+        "resolve",
+        format!("Resolving {}", redact_sensitive_url(&job.url)),
+        Some(10),
+    );
+
+    let mut last_err = match execute_download_inner(
+        config,
+        job.clone(),
+        show_progress,
+        guarded_progress.clone(),
+        on_stage.clone(),
+        0,
+        external_cancel.clone(),
+    )
+    .await
+    {
+        Ok(outcome) => {
+            emit_stage(
+                &on_stage,
+                "done",
+                format!(
+                    "Download complete: {} ({} bytes)",
+                    outcome.stream_id, outcome.bytes_downloaded
+                ),
+                Some(80),
+            );
+            return Ok(outcome);
+        }
+        Err(RuviError::Network(ref msg)) if is_yt && msg.contains("403") => {
+            emit_stage(&on_stage, "http_status", msg.clone(), None);
+            RuviError::Network(msg.clone())
+        }
+        Err(err) => {
+            emit_stage(&on_stage, "error", err.to_string(), None);
+            return Err(err);
+        }
+    };
+
+    let is_loopback_url = url::Url::parse(&job.url).ok().is_some_and(|u| {
+        u.host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1")
+    });
 
     // If the default WAN interface is throttled or IP-blocked by YouTube's edge node (HTTP 403),
     // automatically fail over across available local WAN interfaces on multi-homed systems first
     // so the fastest ANDROID_VR profile can complete immediately on a clean WAN route.
-    if is_yt && std::env::var_os("RUVID_SOURCE_ADDRESS").is_none() {
+    if is_yt && !is_loopback_url && std::env::var_os("RUVID_SOURCE_ADDRESS").is_none() {
         let prev_preferred = crate::resolver::get_preferred_local_ipv4();
         for cand_ip in crate::resolver::local_wan_ipv4_candidates() {
+            if let Err(err) = check_cancelled(external_cancel.as_ref(), "wan failover") {
+                crate::resolver::set_preferred_local_ipv4(prev_preferred);
+                emit_stage(&on_stage, "error", err.to_string(), None);
+                return Err(err);
+            }
             if Some(cand_ip) == prev_preferred {
                 continue;
             }
             crate::resolver::set_preferred_local_ipv4(Some(cand_ip));
+            emit_stage(
+                &on_stage,
+                "fallback",
+                format!("Failing over to local WAN interface {cand_ip}"),
+                None,
+            );
             let mut wan_job = job.clone();
             wan_job.resume = false;
-            match execute_download_inner(config, wan_job, show_progress, on_progress.clone(), 0)
-                .await
+            match execute_download_inner(
+                config,
+                wan_job,
+                show_progress,
+                guarded_progress.clone(),
+                on_stage.clone(),
+                0,
+                external_cancel.clone(),
+            )
+            .await
             {
-                Ok(outcome) => return Ok(outcome),
+                Ok(outcome) => {
+                    emit_stage(
+                        &on_stage,
+                        "done",
+                        format!(
+                            "Download complete: {} ({} bytes)",
+                            outcome.stream_id, outcome.bytes_downloaded
+                        ),
+                        Some(80),
+                    );
+                    return Ok(outcome);
+                }
+                Err(err @ RuviError::Cancelled(_)) => {
+                    crate::resolver::set_preferred_local_ipv4(prev_preferred);
+                    emit_stage(&on_stage, "error", err.to_string(), None);
+                    return Err(err);
+                }
                 Err(RuviError::Network(ref msg)) if msg.contains("403") => {
+                    emit_stage(&on_stage, "http_status", msg.clone(), None);
                     last_err = RuviError::Network(msg.clone());
                 }
                 Err(RuviError::Unsupported(_)) => {}
@@ -200,7 +328,22 @@ pub async fn execute_download_with_progress(
         crate::resolver::set_preferred_local_ipv4(prev_preferred);
     }
 
-    for skip in 1..=3 {
+    if should_stop_innertube_rotation(&last_err) {
+        emit_stage(&on_stage, "error", last_err.to_string(), None);
+        return Err(last_err);
+    }
+
+    for skip in 1..INNERTUBE_PROFILE_COUNT {
+        if let Err(err) = check_cancelled(external_cancel.as_ref(), "innertube fallback") {
+            emit_stage(&on_stage, "error", err.to_string(), None);
+            return Err(err);
+        }
+        emit_stage(
+            &on_stage,
+            "fallback",
+            format!("Switching Innertube client profile (attempt {skip})"),
+            None,
+        );
         let mut retry_job = job.clone();
         // Reset resume state and step down concurrency before switching Innertube client profiles
         // so fresh signed CDN URLs never collide with stale partial checkpoints or burst limits.
@@ -210,28 +353,84 @@ pub async fn execute_download_with_progress(
         } else {
             1
         };
-        match execute_download_inner(config, retry_job, show_progress, on_progress.clone(), skip)
-            .await
+        match execute_download_inner(
+            config,
+            retry_job,
+            show_progress,
+            guarded_progress.clone(),
+            on_stage.clone(),
+            skip,
+            external_cancel.clone(),
+        )
+        .await
         {
-            Ok(outcome) => return Ok(outcome),
+            Ok(outcome) => {
+                emit_stage(
+                    &on_stage,
+                    "done",
+                    format!(
+                        "Download complete: {} ({} bytes)",
+                        outcome.stream_id, outcome.bytes_downloaded
+                    ),
+                    Some(80),
+                );
+                return Ok(outcome);
+            }
+            Err(err @ RuviError::Cancelled(_)) => {
+                emit_stage(&on_stage, "error", err.to_string(), None);
+                return Err(err);
+            }
             Err(RuviError::Network(ref msg)) if msg.contains("403") => {
+                emit_stage(&on_stage, "http_status", msg.clone(), None);
                 last_err = RuviError::Network(msg.clone());
+                if should_stop_innertube_rotation(&last_err) {
+                    break;
+                }
             }
             Err(RuviError::Unsupported(_)) => {}
-            Err(err) => return Err(err),
+            Err(err) => {
+                emit_stage(&on_stage, "error", err.to_string(), None);
+                return Err(err);
+            }
         }
     }
 
+    emit_stage(&on_stage, "error", last_err.to_string(), None);
     Err(last_err)
 }
 
+fn should_stop_innertube_rotation(err: &RuviError) -> bool {
+    matches!(
+        err,
+        RuviError::Network(msg)
+            if msg.contains("all Innertube client profiles exhausted")
+                || msg.contains("all Innertube stream probes forbidden")
+    )
+}
+
+fn cleanup_single_artifacts(output_path: &Path) {
+    if output_path == Path::new("-") {
+        return;
+    }
+    let part = part_file_path(output_path);
+    let ckpt = checkpoint_path_for(&part);
+    let seg_dir = segment_temp_dir(output_path);
+    let _ = std::fs::remove_file(&part);
+    let _ = std::fs::remove_file(&ckpt);
+    let _ = std::fs::remove_dir_all(&seg_dir);
+}
+
+#[allow(clippy::too_many_lines)]
 async fn execute_download_inner(
     config: &RuvidConfig,
     job: DownloadJob,
     show_progress: bool,
     on_progress: Option<ProgressCallback>,
+    on_stage: Option<StageCallback>,
     skip_yt_profiles: usize,
+    external_cancel: Option<CancellationToken>,
 ) -> RuviResult<DownloadOutcome> {
+    check_cancelled(external_cancel.as_ref(), "resolve")?;
     if job.write_manifest.as_deref() == Some(Path::new("-")) {
         let msg = if job.to_stdout {
             "--stdout cannot be combined with --write-manifest -"
@@ -255,18 +454,57 @@ async fn execute_download_inner(
         &job.headers,
         job.allow_private_net || config.network.allow_private_network,
         job.retry_count,
-    )?;
+    )?
+    .with_stage_observer(on_stage.clone());
 
-    let source = if skip_yt_profiles > 0 {
-        crate::resolver::platform::youtube::resolve_youtube_url_skipping(
-            &ctx,
-            &job.url,
-            skip_yt_profiles,
-        )
-        .await?
-    } else {
-        ResolverRegistry::resolve(&ctx, &job.url).await?
+    let parsed_job_url = url::Url::parse(&job.url).ok();
+    let use_yt_spec_resolver = skip_yt_profiles > 0
+        || parsed_job_url.as_ref().is_some_and(|u| {
+            crate::resolver::platform::youtube::is_youtube_url(u)
+                || (ctx.allow_private_net
+                    && u.query_pairs().any(|(k, v)| k == "v" && !v.is_empty()))
+        });
+
+    let source = {
+        let resolve_fut = async {
+            if use_yt_spec_resolver {
+                crate::resolver::platform::youtube::resolve_youtube_url_for_spec(
+                    &ctx,
+                    &job.url,
+                    &job.format_spec,
+                    job.audio_lang.as_deref(),
+                    skip_yt_profiles,
+                )
+                .await
+            } else {
+                ResolverRegistry::resolve(&ctx, &job.url).await
+            }
+        };
+        if let Some(ref ext) = external_cancel {
+            tokio::select! {
+                biased;
+                () = ext.cancelled() => {
+                    return Err(RuviError::Cancelled("download cancelled during resolution".to_string()));
+                }
+                res = resolve_fut => res?,
+            }
+        } else {
+            resolve_fut.await?
+        }
     };
+    check_cancelled(external_cancel.as_ref(), "after resolve")?;
+
+    emit_stage(
+        &on_stage,
+        "resolve",
+        format!(
+            "Resolved {} stream(s) for {}",
+            source.streams.len(),
+            source.title
+        ),
+        None,
+    );
+
     let ctx = if let Some(ref ua_override) = source.user_agent_override {
         ResolveContext::build(
             ua_override,
@@ -277,310 +515,472 @@ async fn execute_download_inner(
             job.allow_private_net || config.network.allow_private_network,
             job.retry_count,
         )?
+        .with_stage_observer(on_stage.clone())
     } else {
         ctx
     };
 
-    // Check if a dual-stream (adaptive video + audio) pair should be selected
-    let dual_stream_pair = if !job.to_stdout
-        && (job.audio_lang.is_none() || job.format_spec != "best")
-    {
-        select_stream_pair_with_lang(&source.streams, &job.format_spec, job.audio_lang.as_deref())
+    let candidates: Vec<DownloadCandidate<'_>> = if job.to_stdout {
+        let selected =
+            select_stream_with_lang(&source.streams, &job.format_spec, job.audio_lang.as_deref())?;
+        if !matches!(selected.payload, StreamPayload::DirectHttp { .. }) {
+            return Err(RuviError::Unsupported(
+                "--stdout streaming is only supported for direct HTTP single-stream downloads"
+                    .to_string(),
+            ));
+        }
+        vec![DownloadCandidate::Single(selected)]
+    } else if job.audio_lang.is_some() && job.format_spec == "best" {
+        let selected =
+            select_stream_with_lang(&source.streams, &job.format_spec, job.audio_lang.as_deref())?;
+        let mut list = vec![DownloadCandidate::Single(selected)];
+        if let Ok(extra) =
+            select_download_candidates(&source.streams, "bestaudio", job.audio_lang.as_deref())
+        {
+            for c in extra {
+                if !list.contains(&c) {
+                    list.push(c);
+                }
+            }
+        }
+        list
     } else {
-        None
+        select_download_candidates(&source.streams, &job.format_spec, job.audio_lang.as_deref())?
     };
 
-    if let Some((video_stream, audio_stream)) = dual_stream_pair {
-        let ext = if video_stream.container.is_empty() {
-            source.default_ext.as_str()
+    let total_candidates = candidates.len();
+    for (cand_idx, candidate) in candidates.into_iter().enumerate() {
+        check_cancelled(external_cancel.as_ref(), "candidate loop")?;
+        let attempt_resume = if cand_idx == 0 { job.resume } else { false };
+        let cand_label = match candidate {
+            DownloadCandidate::Dual { video, audio } => format!("{}+{}", video.id, audio.id),
+            DownloadCandidate::Single(s) => s.id.clone(),
+        };
+
+        if cand_idx == 0 {
+            emit_stage(
+                &on_stage,
+                "client_select",
+                format!("Selected stream candidate: {cand_label}"),
+                None,
+            );
         } else {
-            video_stream.container.as_str()
-        };
-        let resolved = resolve_output_path(
-            job.output_template.as_deref(),
-            &config.download.output_dir,
-            &source.title,
-            ext,
-            &video_stream.id,
-        )?;
-        ensure_writable_destination(&resolved, job.overwrite)?;
-        let output_path = resolved;
+            emit_stage(
+                &on_stage,
+                "fallback",
+                format!("HTTP 403 fallback to stream candidate: {cand_label}"),
+                None,
+            );
+        }
 
-        let parent = output_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let raw_stem = output_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("media");
-        let stem = sanitize_filename(raw_stem);
-        let video_output_path = parent.join(format!("{stem}.video.part"));
-        let audio_output_path = parent.join(format!("{stem}.audio.part"));
-
-        let v_bytes = match &video_stream.payload {
-            StreamPayload::DirectHttp { total_bytes, .. } => *total_bytes,
-            _ => None,
-        };
-        let a_bytes = match &audio_stream.payload {
-            StreamPayload::DirectHttp { total_bytes, .. } => *total_bytes,
-            _ => None,
-        };
-        let combined_total = match (v_bytes, a_bytes) {
-            (Some(v), Some(a)) => Some(v + a),
-            _ => None,
-        };
-
-        let video_plan = DownloadPlan {
-            source: source.clone(),
-            stream: video_stream.clone(),
-            output_path: video_output_path.clone(),
-            jobs: job.jobs.max(1),
-            resume: job.resume,
-            overwrite: job.overwrite,
-            rate_limit_bps,
-            retry_count: job.retry_count,
-            timeout_seconds: job.timeout_seconds,
-            to_stdout: false,
-        };
-        let audio_plan = DownloadPlan {
-            source: source.clone(),
-            stream: audio_stream.clone(),
-            output_path: audio_output_path.clone(),
-            jobs: job.jobs.max(1),
-            resume: job.resume,
-            overwrite: job.overwrite,
-            rate_limit_bps,
-            retry_count: job.retry_count,
-            timeout_seconds: job.timeout_seconds,
-            to_stdout: false,
-        };
-
-        let cancel = CancellationToken::new();
-        spawn_ctrl_c_listener(cancel.clone());
-        let limiter = RateLimiter::new(rate_limit_bps);
-        let progress = DownloadProgress::with_callback(
-            show_progress,
-            combined_total,
-            &source.title,
-            on_progress.clone(),
+        emit_stage(
+            &on_stage,
+            "download",
+            format!("Downloading {cand_label}"),
+            Some(12),
         );
 
-        let is_svpuc_dual = [&video_stream.payload, &audio_stream.payload]
-            .iter()
-            .any(|p| matches!(p, StreamPayload::DirectHttp { url, .. } if url.contains("svpuc=1")));
+        let attempt_res: RuviResult<DownloadOutcome> = match candidate {
+            DownloadCandidate::Dual {
+                video: video_stream,
+                audio: audio_stream,
+            } => {
+                let ext = if video_stream.container.is_empty() {
+                    source.default_ext.as_str()
+                } else {
+                    video_stream.container.as_str()
+                };
+                let output_path = resolve_output_path(
+                    job.output_template.as_deref(),
+                    &config.download.output_dir,
+                    &source.title,
+                    ext,
+                    &video_stream.id,
+                )?;
+                ensure_writable_destination(&output_path, job.overwrite)?;
 
-        let (v_stats, a_stats) = if is_svpuc_dual {
-            let v = dispatch_stream_download(
-                &ctx,
-                &video_plan,
-                video_stream,
-                &progress,
-                &limiter,
-                &cancel,
-            )
-            .await?;
-            let a = dispatch_stream_download(
-                &ctx,
-                &audio_plan,
-                audio_stream,
-                &progress,
-                &limiter,
-                &cancel,
-            )
-            .await?;
-            (v, a)
-        } else {
-            tokio::try_join!(
-                dispatch_stream_download(
-                    &ctx,
-                    &video_plan,
-                    video_stream,
-                    &progress,
-                    &limiter,
-                    &cancel
-                ),
-                dispatch_stream_download(
-                    &ctx,
-                    &audio_plan,
-                    audio_stream,
-                    &progress,
-                    &limiter,
-                    &cancel
-                ),
-            )?
+                let parent = output_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let raw_stem = output_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("media");
+                let stem = sanitize_filename(raw_stem);
+                let video_output_path = parent.join(format!("{stem}.video.part"));
+                let audio_output_path = parent.join(format!("{stem}.audio.part"));
+
+                let v_bytes = match &video_stream.payload {
+                    StreamPayload::DirectHttp { total_bytes, .. } => *total_bytes,
+                    _ => None,
+                };
+                let a_bytes = match &audio_stream.payload {
+                    StreamPayload::DirectHttp { total_bytes, .. } => *total_bytes,
+                    _ => None,
+                };
+
+                let video_plan = DownloadPlan {
+                    source: source.clone(),
+                    stream: video_stream.clone(),
+                    output_path: video_output_path.clone(),
+                    jobs: job.jobs.max(1),
+                    resume: attempt_resume,
+                    overwrite: job.overwrite,
+                    rate_limit_bps,
+                    retry_count: job.retry_count,
+                    timeout_seconds: job.timeout_seconds,
+                    to_stdout: false,
+                };
+                let audio_plan = DownloadPlan {
+                    source: source.clone(),
+                    stream: audio_stream.clone(),
+                    output_path: audio_output_path.clone(),
+                    jobs: job.jobs.max(1),
+                    resume: attempt_resume,
+                    overwrite: job.overwrite,
+                    rate_limit_bps,
+                    retry_count: job.retry_count,
+                    timeout_seconds: job.timeout_seconds,
+                    to_stdout: false,
+                };
+
+                let cancel = if let Some(ref ext) = external_cancel {
+                    ext.clone()
+                } else {
+                    let token = CancellationToken::new();
+                    spawn_ctrl_c_listener(token.clone());
+                    token
+                };
+                let limiter = RateLimiter::new(rate_limit_bps);
+                let dual_progress = DualStreamProgress::new(
+                    show_progress,
+                    v_bytes,
+                    a_bytes,
+                    &source.title,
+                    on_progress.clone(),
+                );
+
+                let is_svpuc_dual = [&video_stream.payload, &audio_stream.payload].iter().any(|p| {
+                    matches!(p, StreamPayload::DirectHttp { url, .. } if url.contains("svpuc=1"))
+                });
+
+                let dl_res = if is_svpuc_dual {
+                    let v = dispatch_stream_download(
+                        &ctx,
+                        &video_plan,
+                        video_stream,
+                        &dual_progress.video_progress,
+                        &limiter,
+                        &cancel,
+                    )
+                    .await;
+                    match v {
+                        Ok(vs) => {
+                            let a = dispatch_stream_download(
+                                &ctx,
+                                &audio_plan,
+                                audio_stream,
+                                &dual_progress.audio_progress,
+                                &limiter,
+                                &cancel,
+                            )
+                            .await;
+                            a.map(|as_| (vs, as_))
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else if cand_idx + 1 < total_candidates {
+                    // Run both branches to completion so a fast sibling 404 never cancels a 403 mid-flight.
+                    let (v_res, a_res) = tokio::join!(
+                        dispatch_stream_download(
+                            &ctx,
+                            &video_plan,
+                            video_stream,
+                            &dual_progress.video_progress,
+                            &limiter,
+                            &cancel
+                        ),
+                        dispatch_stream_download(
+                            &ctx,
+                            &audio_plan,
+                            audio_stream,
+                            &dual_progress.audio_progress,
+                            &limiter,
+                            &cancel
+                        ),
+                    );
+                    match (v_res, a_res) {
+                        (Ok(vs), Ok(as_)) => Ok((vs, as_)),
+                        (Err(err @ RuviError::Cancelled(_)), _)
+                        | (_, Err(err @ RuviError::Cancelled(_))) => Err(err),
+                        (Err(RuviError::Network(msg)), _) | (_, Err(RuviError::Network(msg)))
+                            if msg.contains("403") =>
+                        {
+                            Err(RuviError::Network(msg))
+                        }
+                        (Err(err), _) | (_, Err(err)) => Err(err),
+                    }
+                } else {
+                    tokio::try_join!(
+                        dispatch_stream_download(
+                            &ctx,
+                            &video_plan,
+                            video_stream,
+                            &dual_progress.video_progress,
+                            &limiter,
+                            &cancel
+                        ),
+                        dispatch_stream_download(
+                            &ctx,
+                            &audio_plan,
+                            audio_stream,
+                            &dual_progress.audio_progress,
+                            &limiter,
+                            &cancel
+                        ),
+                    )
+                };
+
+                match dl_res {
+                    Ok((v_stats, a_stats)) => {
+                        if let Err(err) = check_cancelled(external_cancel.as_ref(), "before remux")
+                        {
+                            cleanup_single_artifacts(&video_output_path);
+                            cleanup_single_artifacts(&audio_output_path);
+                            let _ = std::fs::remove_file(&video_output_path);
+                            let _ = std::fs::remove_file(&audio_output_path);
+                            return Err(err);
+                        }
+                        dual_progress.finish();
+                        let total_downloaded = v_stats.bytes_downloaded + a_stats.bytes_downloaded;
+                        emit_stage(
+                            &on_stage,
+                            "remux",
+                            format!("Remuxing {}+{}", video_stream.id, audio_stream.id),
+                            None,
+                        );
+                        remux_dual_streams(
+                            &video_output_path,
+                            &audio_output_path,
+                            &output_path,
+                            job.write_manifest.is_some(),
+                        )
+                        .await?;
+
+                        if let Err(err) =
+                            check_cancelled(external_cancel.as_ref(), "before post-process")
+                        {
+                            let _ = std::fs::remove_file(&output_path);
+                            return Err(err);
+                        }
+                        let chapters_out =
+                            apply_clip_and_chapters(&job, &output_path, &source.chapters).await?;
+
+                        let downloaded_subtitles = if job.subtitles && !source.subtitles.is_empty()
+                        {
+                            download_matching_subtitles(
+                                &ctx,
+                                &source.subtitles,
+                                job.subtitles_lang.as_deref(),
+                                &job.sub_format,
+                                &output_path,
+                                job.overwrite,
+                            )
+                            .await?
+                        } else {
+                            Vec::new()
+                        };
+
+                        let manifest_path_str = if let Some(ref m_path) = job.write_manifest {
+                            write_dual_stream_handoff_manifest(
+                                m_path,
+                                &source,
+                                video_stream,
+                                audio_stream,
+                                &video_output_path,
+                                &audio_output_path,
+                                &output_path,
+                                total_downloaded,
+                                &downloaded_subtitles,
+                            )?;
+                            Some(m_path.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        };
+
+                        Ok(DownloadOutcome {
+                            ok: true,
+                            url: redact_sensitive_url(&job.url),
+                            title: source.title.clone(),
+                            stream_id: format!("{}+{}", video_stream.id, audio_stream.id),
+                            output_path: output_path.to_string_lossy().into_owned(),
+                            bytes_downloaded: total_downloaded,
+                            resumed: v_stats.resumed || a_stats.resumed,
+                            chunks_total: v_stats.chunks_total + a_stats.chunks_total,
+                            chunks_resumed: v_stats.chunks_resumed + a_stats.chunks_resumed,
+                            manifest_path: manifest_path_str,
+                            subtitles: downloaded_subtitles,
+                            chapters: chapters_out,
+                        })
+                    }
+                    Err(err) => {
+                        cleanup_single_artifacts(&video_output_path);
+                        cleanup_single_artifacts(&audio_output_path);
+                        let _ = std::fs::remove_file(&video_output_path);
+                        let _ = std::fs::remove_file(&audio_output_path);
+                        Err(err)
+                    }
+                }
+            }
+            DownloadCandidate::Single(selected_ref) => {
+                let selected = selected_ref.clone();
+                let output_path = if job.to_stdout {
+                    PathBuf::from("-")
+                } else {
+                    let ext = if selected.container.is_empty() {
+                        source.default_ext.as_str()
+                    } else {
+                        selected.container.as_str()
+                    };
+                    let resolved = resolve_output_path(
+                        job.output_template.as_deref(),
+                        &config.download.output_dir,
+                        &source.title,
+                        ext,
+                        &selected.id,
+                    )?;
+                    ensure_writable_destination(&resolved, job.overwrite)?;
+                    resolved
+                };
+
+                if job.to_stdout && !matches!(selected.payload, StreamPayload::DirectHttp { .. }) {
+                    return Err(RuviError::Unsupported(
+                        "--stdout streaming is only supported for direct HTTP single-stream downloads"
+                            .to_string(),
+                    ));
+                }
+
+                let total_bytes = match &selected.payload {
+                    StreamPayload::DirectHttp { total_bytes, .. } => *total_bytes,
+                    _ => None,
+                };
+
+                let plan = DownloadPlan {
+                    source: source.clone(),
+                    stream: selected.clone(),
+                    output_path: output_path.clone(),
+                    jobs: job.jobs.max(1),
+                    resume: attempt_resume,
+                    overwrite: job.overwrite,
+                    rate_limit_bps,
+                    retry_count: job.retry_count,
+                    timeout_seconds: job.timeout_seconds,
+                    to_stdout: job.to_stdout,
+                };
+
+                let cancel = if let Some(ref ext) = external_cancel {
+                    ext.clone()
+                } else {
+                    let token = CancellationToken::new();
+                    spawn_ctrl_c_listener(token.clone());
+                    token
+                };
+                let limiter = RateLimiter::new(plan.rate_limit_bps);
+                let progress = DownloadProgress::with_callback(
+                    show_progress && !job.to_stdout,
+                    total_bytes,
+                    &source.title,
+                    on_progress.clone(),
+                );
+
+                match dispatch_stream_download(&ctx, &plan, &selected, &progress, &limiter, &cancel)
+                    .await
+                {
+                    Ok(stats) => {
+                        if let Err(err) =
+                            check_cancelled(external_cancel.as_ref(), "before post-process")
+                        {
+                            if !job.to_stdout {
+                                let _ = std::fs::remove_file(&output_path);
+                            }
+                            return Err(err);
+                        }
+                        progress.finish();
+
+                        let chapters_out = if !job.to_stdout {
+                            apply_clip_and_chapters(&job, &output_path, &source.chapters).await?
+                        } else {
+                            Vec::new()
+                        };
+
+                        let downloaded_subtitles =
+                            if job.subtitles && !job.to_stdout && !source.subtitles.is_empty() {
+                                download_matching_subtitles(
+                                    &ctx,
+                                    &source.subtitles,
+                                    job.subtitles_lang.as_deref(),
+                                    &job.sub_format,
+                                    &output_path,
+                                    job.overwrite,
+                                )
+                                .await?
+                            } else {
+                                Vec::new()
+                            };
+
+                        let manifest_path_str = if let Some(ref m_path) = job.write_manifest {
+                            write_handoff_manifest(
+                                m_path,
+                                &source,
+                                &selected,
+                                &output_path,
+                                stats.bytes_downloaded,
+                                &downloaded_subtitles,
+                            )?;
+                            Some(m_path.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        };
+
+                        Ok(DownloadOutcome {
+                            ok: true,
+                            url: redact_sensitive_url(&job.url),
+                            title: source.title.clone(),
+                            stream_id: selected.id,
+                            output_path: output_path.to_string_lossy().into_owned(),
+                            bytes_downloaded: stats.bytes_downloaded,
+                            resumed: stats.resumed,
+                            chunks_total: stats.chunks_total,
+                            chunks_resumed: stats.chunks_resumed,
+                            manifest_path: manifest_path_str,
+                            subtitles: downloaded_subtitles,
+                            chapters: chapters_out,
+                        })
+                    }
+                    Err(err) => {
+                        cleanup_single_artifacts(&output_path);
+                        Err(err)
+                    }
+                }
+            }
         };
 
-        progress.finish();
-
-        let total_downloaded = v_stats.bytes_downloaded + a_stats.bytes_downloaded;
-        remux_dual_streams(
-            &video_output_path,
-            &audio_output_path,
-            &output_path,
-            job.write_manifest.is_some(),
-        )?;
-
-        let chapters_out = apply_clip_and_chapters(&job, &output_path, &source.chapters)?;
-
-        let downloaded_subtitles = if job.subtitles && !source.subtitles.is_empty() {
-            download_matching_subtitles(
-                &ctx,
-                &source.subtitles,
-                job.subtitles_lang.as_deref(),
-                &job.sub_format,
-                &output_path,
-                job.overwrite,
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-
-        let manifest_path_str = if let Some(ref m_path) = job.write_manifest {
-            write_dual_stream_handoff_manifest(
-                m_path,
-                &source,
-                video_stream,
-                audio_stream,
-                &video_output_path,
-                &audio_output_path,
-                &output_path,
-                total_downloaded,
-                &downloaded_subtitles,
-            )?;
-            Some(m_path.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-
-        return Ok(DownloadOutcome {
-            ok: true,
-            url: redact_sensitive_url(&job.url),
-            title: source.title,
-            stream_id: format!("{}+{}", video_stream.id, audio_stream.id),
-            output_path: output_path.to_string_lossy().into_owned(),
-            bytes_downloaded: total_downloaded,
-            resumed: v_stats.resumed || a_stats.resumed,
-            chunks_total: v_stats.chunks_total + a_stats.chunks_total,
-            chunks_resumed: v_stats.chunks_resumed + a_stats.chunks_resumed,
-            manifest_path: manifest_path_str,
-            subtitles: downloaded_subtitles,
-            chapters: chapters_out,
-        });
+        match attempt_res {
+            Ok(outcome) => return Ok(outcome),
+            Err(RuviError::Network(ref msg))
+                if msg.contains("403") && cand_idx + 1 < total_candidates =>
+            {
+                emit_stage(&on_stage, "http_status", msg.clone(), None);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
     }
 
-    let selected =
-        select_stream_with_lang(&source.streams, &job.format_spec, job.audio_lang.as_deref())?
-            .clone();
-
-    let output_path = if job.to_stdout {
-        PathBuf::from("-")
-    } else {
-        let ext = if selected.container.is_empty() {
-            source.default_ext.as_str()
-        } else {
-            selected.container.as_str()
-        };
-        let resolved = resolve_output_path(
-            job.output_template.as_deref(),
-            &config.download.output_dir,
-            &source.title,
-            ext,
-            &selected.id,
-        )?;
-        ensure_writable_destination(&resolved, job.overwrite)?;
-        resolved
-    };
-
-    if job.to_stdout && !matches!(selected.payload, StreamPayload::DirectHttp { .. }) {
-        return Err(RuviError::Unsupported(
-            "--stdout streaming is only supported for direct HTTP single-stream downloads"
-                .to_string(),
-        ));
-    }
-
-    let total_bytes = match &selected.payload {
-        StreamPayload::DirectHttp { total_bytes, .. } => *total_bytes,
-        _ => None,
-    };
-
-    let plan = DownloadPlan {
-        source: source.clone(),
-        stream: selected.clone(),
-        output_path: output_path.clone(),
-        jobs: job.jobs.max(1),
-        resume: job.resume,
-        overwrite: job.overwrite,
-        rate_limit_bps,
-        retry_count: job.retry_count,
-        timeout_seconds: job.timeout_seconds,
-        to_stdout: job.to_stdout,
-    };
-
-    let cancel = CancellationToken::new();
-    spawn_ctrl_c_listener(cancel.clone());
-    let limiter = RateLimiter::new(plan.rate_limit_bps);
-    let progress = DownloadProgress::with_callback(
-        show_progress && !job.to_stdout,
-        total_bytes,
-        &source.title,
-        on_progress,
-    );
-
-    let stats =
-        dispatch_stream_download(&ctx, &plan, &selected, &progress, &limiter, &cancel).await?;
-
-    progress.finish();
-
-    let chapters_out = if !job.to_stdout {
-        apply_clip_and_chapters(&job, &output_path, &source.chapters)?
-    } else {
-        Vec::new()
-    };
-
-    let downloaded_subtitles = if job.subtitles && !job.to_stdout && !source.subtitles.is_empty() {
-        download_matching_subtitles(
-            &ctx,
-            &source.subtitles,
-            job.subtitles_lang.as_deref(),
-            &job.sub_format,
-            &output_path,
-            job.overwrite,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
-
-    let manifest_path_str = if let Some(ref m_path) = job.write_manifest {
-        write_handoff_manifest(
-            m_path,
-            &source,
-            &selected,
-            &output_path,
-            stats.bytes_downloaded,
-            &downloaded_subtitles,
-        )?;
-        Some(m_path.to_string_lossy().into_owned())
-    } else {
-        None
-    };
-
-    Ok(DownloadOutcome {
-        ok: true,
-        url: redact_sensitive_url(&job.url),
-        title: source.title,
-        stream_id: selected.id,
-        output_path: output_path.to_string_lossy().into_owned(),
-        bytes_downloaded: stats.bytes_downloaded,
-        resumed: stats.resumed,
-        chunks_total: stats.chunks_total,
-        chunks_resumed: stats.chunks_resumed,
-        manifest_path: manifest_path_str,
-        subtitles: downloaded_subtitles,
-        chapters: chapters_out,
-    })
+    Err(RuviError::Unsupported(
+        "no downloadable stream candidate succeeded".to_string(),
+    ))
 }
 
 async fn download_matching_subtitles(
@@ -702,113 +1102,36 @@ async fn dispatch_stream_download(
     }
 }
 
-fn find_ruvic_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("RUVID_RUVIC_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let exe_name = if cfg!(windows) { "ruvic.exe" } else { "ruvic" };
-    if let Ok(curr) = std::env::current_exe()
-        && let Some(dir) = curr.parent()
-    {
-        let sibling = dir.join(exe_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-        // Check workspace relative target directories (e.g. ../../../../ruvic/target/{release,debug}/ruvic.exe)
-        for ancestor in dir.ancestors().take(5) {
-            for profile in ["release", "debug"] {
-                let candidate = ancestor
-                    .join("ruvic")
-                    .join("target")
-                    .join(profile)
-                    .join(exe_name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let installed = PathBuf::from(local).join("RuviTube").join(exe_name);
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn remux_dual_streams(
+// Muxing and trimming run in-process through the pure-Rust `ruvic` library:
+// no child process, no PATH lookup, no external ffmpeg/ruvic binary.
+async fn remux_dual_streams(
     video_part: &Path,
     audio_part: &Path,
     output_path: &Path,
     keep_parts: bool,
 ) -> RuviResult<()> {
-    let cleanup = || {
-        if !keep_parts {
-            let _ = std::fs::remove_file(video_part);
-            let _ = std::fs::remove_file(audio_part);
-        }
+    use ruvic::operations::remux::{RemuxRequest, execute_remux};
+    let req = RemuxRequest {
+        input: video_part.to_path_buf(),
+        secondary_input: Some(audio_part.to_path_buf()),
+        output: output_path.to_path_buf(),
+        overwrite: true,
+        video_stream: None,
+        audio_stream: None,
     };
-
-    if let Some(ruvic_bin) = find_ruvic_binary() {
-        let output = std::process::Command::new(&ruvic_bin)
-            .args([
-                "remux",
-                "--video",
-                &video_part.to_string_lossy(),
-                "--audio",
-                &audio_part.to_string_lossy(),
-                "-o",
-                &output_path.to_string_lossy(),
-                "--overwrite",
-                "-q",
-            ])
-            .output();
-        match output {
-            Ok(out) if out.status.success() && output_path.is_file() => {
-                cleanup();
-                return Ok(());
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                let detail = if stderr.is_empty() {
-                    String::from_utf8_lossy(&out.stdout).trim().to_string()
-                } else {
-                    stderr
-                };
-                cleanup();
-                return Err(RuviError::General(format!(
-                    "ruvic dual-stream remux failed (exit {:?}): {detail}",
-                    out.status.code()
-                )));
-            }
-            Err(err) => {
-                cleanup();
-                return Err(RuviError::General(format!(
-                    "failed invoking ruvic remux ({}): {err}",
-                    ruvic_bin.display()
-                )));
-            }
-        }
+    execute_remux(
+        &ruvic::backend::native::NativeMediaBackend::new(),
+        &ruvic::config::RuvicConfig::default(),
+        req,
+        false,
+    )
+    .await
+    // Parts are kept on failure so the downloaded bytes are not lost.
+    .map_err(|e| RuviError::General(format!("dual-stream remux failed: {e}")))?;
+    if !keep_parts {
+        let _ = std::fs::remove_file(video_part);
+        let _ = std::fs::remove_file(audio_part);
     }
-
-    // Fallback when running isolated ruvid builds without ruvic.exe nearby.
-    if video_part.is_file() {
-        std::fs::copy(video_part, output_path)?;
-    }
-
-    cleanup();
     Ok(())
 }
 
@@ -875,7 +1198,7 @@ fn resolve_clip_range(job: &DownloadJob) -> RuviResult<Option<(f64, Option<f64>)
     Ok(Some((start_s, computed_end)))
 }
 
-fn apply_clip_and_chapters(
+async fn apply_clip_and_chapters(
     job: &DownloadJob,
     output_path: &Path,
     chapters: &[Chapter],
@@ -883,30 +1206,25 @@ fn apply_clip_and_chapters(
     if !output_path.is_file() {
         return Ok(Vec::new());
     }
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4")
+        .to_string();
 
     if let Some((start_s, end_opt)) = resolve_clip_range(job)? {
-        let tmp_clip = output_path.with_extension("clip.tmp.mp4");
-        trim_media_range(output_path, &tmp_clip, start_s, end_opt, 60.0)?;
-        if tmp_clip.is_file() {
-            std::fs::rename(&tmp_clip, output_path)?;
-        }
+        // Keep the real extension so ruvic picks the matching container.
+        let tmp_clip = output_path.with_extension(format!("clip.tmp.{ext}"));
+        trim_media_range(output_path, &tmp_clip, start_s, end_opt).await?;
+        std::fs::rename(&tmp_clip, output_path)?;
     }
 
     let mut chapter_files = Vec::new();
     if job.split_chapters && !chapters.is_empty() {
-        let total_dur = chapters
-            .last()
-            .map(|c| c.end_seconds.max(1.0))
-            .unwrap_or(60.0);
         let parent = output_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let ext = output_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4");
-
         for (i, ch) in chapters.iter().enumerate() {
             let clean_title = sanitize_filename(&ch.title);
             let chap_path = parent.join(format!("{:02} - {clean_title}.{ext}", i + 1));
@@ -915,76 +1233,39 @@ fn apply_clip_and_chapters(
                 &chap_path,
                 ch.start_seconds,
                 Some(ch.end_seconds),
-                total_dur,
-            )?;
-            if chap_path.is_file() {
-                chapter_files.push(chap_path.to_string_lossy().into_owned());
-            }
+            )
+            .await?;
+            chapter_files.push(chap_path.to_string_lossy().into_owned());
         }
     }
 
     Ok(chapter_files)
 }
 
-fn trim_media_range(
+async fn trim_media_range(
     src_path: &Path,
     dst_path: &Path,
     start_s: f64,
     end_opt: Option<f64>,
-    total_dur_hint: f64,
 ) -> RuviResult<()> {
-    let mut trimmed = false;
-    if let Some(ruvic_bin) = find_ruvic_binary() {
-        let mut cmd = std::process::Command::new(ruvic_bin);
-        cmd.args([
-            "trim",
-            &src_path.to_string_lossy(),
-            "--start",
-            &format!("{start_s:.3}"),
-        ]);
-        if let Some(end_s) = end_opt {
-            let dur = (end_s - start_s).max(0.1);
-            cmd.args(["--duration", &format!("{dur:.3}")]);
-        }
-        cmd.args(["-o", &dst_path.to_string_lossy(), "--overwrite", "-q"]);
-        if let Ok(st) = cmd.status()
-            && st.success()
-            && dst_path.is_file()
-        {
-            trimmed = true;
-        }
-    }
-
-    if !trimmed {
-        // Fallback: bounded streaming proportional byte copy
-        use std::io::{Read, Seek, SeekFrom, Write};
-        let mut f = std::fs::File::open(src_path)?;
-        let len = f.metadata()?.len();
-        let total_d = total_dur_hint
-            .max(end_opt.unwrap_or(start_s + 10.0))
-            .max(1.0);
-        let start_frac = (start_s / total_d).clamp(0.0, 0.95);
-        let end_frac = end_opt
-            .map(|e| (e / total_d).clamp(start_frac, 1.0))
-            .unwrap_or(1.0);
-        let start_byte = ((len as f64) * start_frac) as u64;
-        let end_byte = (((len as f64) * end_frac) as u64).max(start_byte.min(len));
-        let mut remaining = end_byte.saturating_sub(start_byte);
-        if remaining == 0 && len > 0 {
-            remaining = len.saturating_sub(start_byte).max(1);
-        }
-        f.seek(SeekFrom::Start(start_byte.min(len)))?;
-        let mut out = std::fs::File::create(dst_path)?;
-        let mut buf = [0u8; 64 * 1024];
-        while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
-            let n = f.read(&mut buf[..to_read])?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n])?;
-            remaining -= n as u64;
-        }
-    }
-    Ok(())
+    use ruvic::operations::trim::{TrimRequest, execute_trim};
+    let req = TrimRequest {
+        input: src_path.to_path_buf(),
+        output: dst_path.to_path_buf(),
+        start: format!("{start_s:.3}"),
+        end: None,
+        duration: end_opt.map(|e| (e - start_s).max(0.1)),
+        reencode: false,
+        overwrite: true,
+    };
+    // A failed trim is an error: the old proportional byte-copy fallback wrote corrupt files.
+    execute_trim(
+        &ruvic::backend::native::NativeMediaBackend::new(),
+        &ruvic::config::RuvicConfig::default(),
+        req,
+        false,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| RuviError::General(format!("trim failed: {e}")))
 }

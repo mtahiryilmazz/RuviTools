@@ -76,7 +76,7 @@ impl ResolverRegistry {
 
             let html_resolver = HtmlMetadataPlatformResolver;
             if html_resolver.can_handle(&probe.final_url, ct) {
-                let (html, final_url, _) = ctx.fetch_text_limited(probe.final_url.as_str()).await?;
+                let (html, final_url, _) = ctx.fetch_html_limited(probe.final_url.as_str()).await?;
                 if let Some(yt_source) =
                     resolve_youtube_from_html(ctx, raw_url, &final_url, &html).await?
                 {
@@ -210,14 +210,24 @@ pub async fn fetch_playlist_entries(
 ) -> RuviResult<Vec<PlaylistEntry>> {
     let parsed = ctx.validate_url(playlist_url)?;
     if is_youtube_url(&parsed) {
-        let resp = ctx
+        let mut req = ctx
             .client
             .get(parsed.clone())
             .header(
                 reqwest::header::USER_AGENT,
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             )
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9");
+        if !ctx.custom_headers.contains_key(reqwest::header::ACCEPT) {
+            req = req.header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            );
+        }
+        if !ctx.custom_headers.contains_key("sec-fetch-mode") {
+            req = req.header("sec-fetch-mode", "navigate");
+        }
+        let resp = req
             .send()
             .await
             .map_err(|err| RuviError::Network(format!("YouTube playlist request failed: {err}")))?;

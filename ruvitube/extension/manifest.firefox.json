@@ -1,21 +1,59 @@
 {
   "manifest_version": 3,
   "name": "RuviTube",
-  "version": "2.5.0",
-  "description": "RuviTube v2.5 (RuviTools Saf Rust Motoru): 16-part asenkron Range pipelining, HTTP 403 otomatik kurtarma, 4K/8K, otomatik MP3 (320k/192k/VBR) yüksek hızlı indirme.",
+  "version": "2.8.0",
+  "description": "RuviTube v2.8 (RuviTools Saf Rust Motoru): Genel web medya yakalama, HLS/DASH, YouTube video/MP3 ve paralel indirme.",
   "default_locale": "tr",
   "permissions": [
     "nativeMessaging",
     "downloads",
-    "storage"
+    "storage",
+    "alarms",
+    "notifications",
+    "tabs",
+    "webRequest",
+    "scripting"
   ],
   "host_permissions": [
-    "https://www.youtube.com/*",
-    "https://m.youtube.com/*",
-    "https://music.youtube.com/*",
-    "https://youtu.be/*"
+    "<all_urls>"
   ],
   "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "media-probe.js"
+      ],
+      "world": "MAIN",
+      "all_frames": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "page-media.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://music.youtube.com/*",
+        "https://youtu.be/*"
+      ],
+      "js": [
+        "player-probe.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    },
     {
       "matches": [
         "https://www.youtube.com/*",
@@ -52,7 +90,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "ruvitube@ruvitools.dev",
-      "strict_min_version": "115.0"
+      "strict_min_version": "128.0"
     }
   },
   "icons": {

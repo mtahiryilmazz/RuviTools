@@ -41,15 +41,28 @@ impl RoutePayload {
 }
 
 #[derive(Clone)]
+pub struct RecordedRequest {
+    pub method: String,
+    pub full_path: String,
+    pub path_only: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+pub type DynamicRouteHandler = Arc<dyn Fn(&RecordedRequest) -> RoutePayload + Send + Sync>;
+
+#[derive(Clone)]
 pub enum RouteEntry {
     Static(RoutePayload),
     Sequence(Arc<Mutex<Vec<RoutePayload>>>),
+    Dynamic(DynamicRouteHandler),
 }
 
 pub struct MockHttpServer {
     pub base_url: String,
     pub routes: Arc<Mutex<HashMap<String, RouteEntry>>>,
     pub requests: Arc<Mutex<Vec<String>>>,
+    pub recorded: Arc<Mutex<Vec<RecordedRequest>>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     _thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -58,11 +71,13 @@ impl MockHttpServer {
     pub async fn start() -> Self {
         let routes: Arc<Mutex<HashMap<String, RouteEntry>>> = Arc::new(Mutex::new(HashMap::new()));
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
 
         let routes_c = routes.clone();
         let reqs_c = requests.clone();
+        let rec_c = recorded.clone();
 
         let thread = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -85,49 +100,87 @@ impl MockHttpServer {
                             };
                             let routes_h = routes_c.clone();
                             let reqs_h = reqs_c.clone();
+                            let rec_h = rec_c.clone();
                             tokio::spawn(async move {
-                                let mut buf = [0u8; 8192];
-                                let n = match stream.read(&mut buf).await {
-                                    Ok(n) if n > 0 => n,
-                                    _ => return,
+                                let mut raw_buf = Vec::with_capacity(4096);
+                                let mut tmp = [0u8; 2048];
+                                let header_end = loop {
+                                    if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        break pos;
+                                    }
+                                    let n = match stream.read(&mut tmp).await {
+                                        Ok(n) if n > 0 => n,
+                                        _ => return,
+                                    };
+                                    raw_buf.extend_from_slice(&tmp[..n]);
+                                    if raw_buf.len() > 1024 * 1024 {
+                                        return;
+                                    }
                                 };
-                                let req_str = String::from_utf8_lossy(&buf[..n]);
-                                let mut lines = req_str.lines();
+
+                                let header_str = String::from_utf8_lossy(&raw_buf[..header_end]);
+                                let mut lines = header_str.lines();
                                 let first_line = lines.next().unwrap_or("");
                                 let mut parts = first_line.split_whitespace();
-                                let _method = parts.next().unwrap_or("GET");
-                                let full_path = parts.next().unwrap_or("/");
-                                let path_only = full_path.split('?').next().unwrap_or(full_path).to_string();
+                                let method = parts.next().unwrap_or("GET").to_string();
+                                let full_path = parts.next().unwrap_or("/").to_string();
+                                let path_only = full_path.split('?').next().unwrap_or(&full_path).to_string();
 
-                                let mut range_hdr = None;
+                                let mut headers_map: HashMap<String, String> = HashMap::new();
                                 for line in lines {
-                                    if let Some((k, v)) = line.split_once(':')
-                                        && k.trim().eq_ignore_ascii_case("Range")
-                                    {
-                                        range_hdr = Some(v.trim().to_string());
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        headers_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
                                     }
                                 }
+                                let range_hdr = headers_map.get("range").cloned();
+                                let content_len = headers_map
+                                    .get("content-length")
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(0);
+
+                                let body_start = header_end + 4;
+                                while raw_buf.len() < body_start + content_len {
+                                    let n = match stream.read(&mut tmp).await {
+                                        Ok(n) if n > 0 => n,
+                                        _ => break,
+                                    };
+                                    raw_buf.extend_from_slice(&tmp[..n]);
+                                }
+                                let body_end = (body_start + content_len).min(raw_buf.len());
+                                let body = raw_buf[body_start..body_end].to_vec();
+
+                                let rec_req = RecordedRequest {
+                                    method,
+                                    full_path: full_path.clone(),
+                                    path_only: path_only.clone(),
+                                    headers: headers_map,
+                                    body,
+                                };
 
                                 reqs_h.lock().unwrap().push(format!(
                                     "{} range={}",
                                     full_path,
                                     range_hdr.as_deref().unwrap_or("-")
                                 ));
+                                rec_h.lock().unwrap().push(rec_req.clone());
 
-                                let payload_opt = {
+                                let entry_opt = {
                                     let guard = routes_h.lock().unwrap();
-                                    guard.get(&path_only).map(|entry| match entry {
-                                        RouteEntry::Static(p) => p.clone(),
-                                        RouteEntry::Sequence(q) => {
-                                            let mut vec = q.lock().unwrap();
-                                            if vec.len() > 1 {
-                                                vec.remove(0)
-                                            } else {
-                                                vec[0].clone()
-                                            }
-                                        }
-                                    })
+                                    guard.get(&path_only).cloned()
                                 };
+
+                                let payload_opt = entry_opt.map(|entry| match entry {
+                                    RouteEntry::Static(p) => p,
+                                    RouteEntry::Sequence(q) => {
+                                        let mut vec = q.lock().unwrap();
+                                        if vec.len() > 1 {
+                                            vec.remove(0)
+                                        } else {
+                                            vec[0].clone()
+                                        }
+                                    }
+                                    RouteEntry::Dynamic(handler) => handler(&rec_req),
+                                });
 
                                 let Some(payload) = payload_opt else {
                                     let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
@@ -200,6 +253,7 @@ impl MockHttpServer {
             base_url: format!("http://{addr}"),
             routes,
             requests,
+            recorded,
             shutdown: Some(tx),
             _thread: Some(thread),
         }
@@ -219,12 +273,27 @@ impl MockHttpServer {
         );
     }
 
+    pub fn set_handler<F>(&self, path: &str, handler: F)
+    where
+        F: Fn(&RecordedRequest) -> RoutePayload + Send + Sync + 'static,
+    {
+        self.routes
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), RouteEntry::Dynamic(Arc::new(handler)));
+    }
+
     pub fn request_log(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
     }
 
+    pub fn recorded_requests(&self) -> Vec<RecordedRequest> {
+        self.recorded.lock().unwrap().clone()
+    }
+
     pub fn clear_requests(&self) {
         self.requests.lock().unwrap().clear();
+        self.recorded.lock().unwrap().clear();
     }
 }
 

@@ -69,6 +69,7 @@ codec = "vp9"
 }
 
 #[test]
+#[cfg(feature = "ffmpeg-backend")]
 fn doctor_reports_native_engine_and_optional_ffmpeg_override() {
     let tmp = tempfile::tempdir().unwrap();
 

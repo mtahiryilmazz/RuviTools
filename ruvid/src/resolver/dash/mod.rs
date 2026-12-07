@@ -159,6 +159,7 @@ pub fn resolve_dash_from_xml(
                     codecs: rep.codecs.clone(),
                     frame_rate: rep.frame_rate.clone(),
                     language: aset.lang.clone(),
+                    init_byte_range: None,
                     payload: StreamPayload::Dash {
                         mpd_url: mpd_url.to_string(),
                         init_segment_url: init_url,

@@ -1,3 +1,6 @@
+// Exercises the opt-in external ffmpeg backend via a fake binary.
+#![cfg(feature = "ffmpeg-backend")]
+
 mod common;
 
 use predicates::prelude::*;

@@ -1,7 +1,9 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig, vbr_quality_index};
 use symphonia::core::codecs::audio::{AudioDecoderOptions, CODEC_ID_NULL_AUDIO};
@@ -390,6 +392,258 @@ fn resample_linear_f32<'a>(
     Cow::Owned(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TsAudioExtract {
+    pub frames: usize,
+    pub codec: Option<&'static str>,
+}
+
+pub fn is_mpegts_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 376];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    n >= 188 && buf[0] == 0x47 && (n < 376 || buf[188] == 0x47)
+}
+
+fn adts_frame_len(data: &[u8]) -> Option<usize> {
+    if data.len() < 7 || data[0] != 0xFF || (data[1] & 0xF6) != 0xF0 {
+        return None;
+    }
+    let sr_idx = (data[2] >> 2) & 0x0F;
+    if sr_idx >= 13 {
+        return None;
+    }
+    let frame_len = (usize::from(data[3] & 0x03) << 11)
+        | (usize::from(data[4]) << 3)
+        | usize::from(data[5] >> 5);
+    (7..=8192).contains(&frame_len).then_some(frame_len)
+}
+
+fn mpeg_audio_frame_len(data: &[u8]) -> Option<usize> {
+    if data.len() < 4 || data[0] != 0xFF || (data[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let version = (data[1] >> 3) & 0x03;
+    let layer = (data[1] >> 1) & 0x03;
+    let br_idx = ((data[2] >> 4) & 0x0F) as usize;
+    let sr_idx = ((data[2] >> 2) & 0x03) as usize;
+    let padding = usize::from((data[2] >> 1) & 0x01);
+    if version == 1 || layer == 0 || br_idx == 0 || br_idx == 0x0F || sr_idx == 3 {
+        return None;
+    }
+    let sample_rate = match (version, sr_idx) {
+        (3, 0) => 44_100,
+        (3, 1) => 48_000,
+        (3, 2) => 32_000,
+        (2, 0) => 22_050,
+        (2, 1) => 24_000,
+        (2, 2) => 16_000,
+        (0, 0) => 11_025,
+        (0, 1) => 12_000,
+        (0, 2) => 8_000,
+        _ => return None,
+    };
+    const V1_L3: [usize; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const V2_L3: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    const V1_L2: [usize; 15] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+    ];
+    const V1_L1: [usize; 15] = [
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+    ];
+    const V2_L1: [usize; 15] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+    ];
+    let kbps = match (version, layer) {
+        (3, 1) => V1_L3[br_idx],
+        (3, 2) => V1_L2[br_idx],
+        (3, 3) => V1_L1[br_idx],
+        (_, 1 | 2) => V2_L3[br_idx],
+        (_, 3) => V2_L1[br_idx],
+        _ => return None,
+    };
+    let bps = kbps * 1000;
+    let frame_len = match (version, layer) {
+        (_, 3) => ((12 * bps / sample_rate) + padding) * 4,
+        (3, 1) | (_, 2) => (144 * bps / sample_rate) + padding,
+        (_, 1) => (72 * bps / sample_rate) + padding,
+        _ => return None,
+    };
+    (4..=4096).contains(&frame_len).then_some(frame_len)
+}
+
+fn drain_ts_audio_frames(
+    buf: &mut Vec<u8>,
+    out: &mut dyn Write,
+    detected_codec: &mut Option<&'static str>,
+    frames: &mut usize,
+    at_eof: bool,
+) -> RuviResult<bool> {
+    let mut pos = 0usize;
+    let mut emitted = false;
+    while pos < buf.len() {
+        let mut matched: Option<(usize, &'static str)> = None;
+        if (*detected_codec).is_none_or(|c| c == "aac")
+            && let Some(flen) = adts_frame_len(&buf[pos..])
+        {
+            matched = Some((flen, "aac"));
+        }
+        if matched.is_none()
+            && (*detected_codec).is_none_or(|c| c == "mp3")
+            && let Some(flen) = mpeg_audio_frame_len(&buf[pos..])
+        {
+            matched = Some((flen, "mp3"));
+        }
+        if let Some((flen, codec)) = matched {
+            if pos + flen <= buf.len() {
+                out.write_all(&buf[pos..pos + flen])?;
+                *detected_codec = Some(codec);
+                *frames += 1;
+                emitted = true;
+                pos += flen;
+                continue;
+            }
+            break;
+        }
+        if !at_eof && buf.len() - pos < 7 {
+            break;
+        }
+        pos += 1;
+    }
+    if pos > 0 {
+        buf.drain(..pos);
+    }
+    Ok(emitted)
+}
+
+/// Scans 188-byte MPEG-TS packets for audio PES (`stream_id` `0xC0..=0xDF`), strips TS/PES headers,
+/// and extracts valid ADTS AAC (`0xFFF?`) or MPEG audio (`0xFFFB`/`0xFFF3`) frames.
+/// Returns `frames = 0, codec = None` cleanly when no valid audio frames exist.
+pub fn extract_ts_audio_stream(
+    input_path: &Path,
+    out: &mut dyn Write,
+) -> RuviResult<TsAudioExtract> {
+    let file = File::open(input_path).map_err(|err| {
+        RuviError::Filesystem(format!("failed opening {}: {err}", input_path.display()))
+    })?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut pkt = [0u8; 188];
+    let mut pid_bufs: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut selected_pid: Option<u16> = None;
+    let mut detected_codec: Option<&'static str> = None;
+    let mut frames = 0usize;
+    let mut pkt_idx = 0usize;
+
+    loop {
+        let mut read_total = 0usize;
+        while read_total < 188 {
+            let n = reader.read(&mut pkt[read_total..])?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        if read_total < 188 {
+            break;
+        }
+        if pkt[0] != 0x47 {
+            if pkt_idx < 2 {
+                return Ok(TsAudioExtract {
+                    frames: 0,
+                    codec: None,
+                });
+            }
+            pkt_idx += 1;
+            continue;
+        }
+        pkt_idx += 1;
+
+        let pusi = (pkt[1] & 0x40) != 0;
+        let pid = u16::from_be_bytes([pkt[1] & 0x1F, pkt[2]]);
+        if selected_pid.is_some_and(|sel| sel != pid) {
+            continue;
+        }
+
+        let afc = (pkt[3] >> 4) & 0x03;
+        if afc == 0 || afc == 2 {
+            continue;
+        }
+        let off = if afc == 3 {
+            let ad_len = usize::from(pkt[4]);
+            5usize.saturating_add(ad_len)
+        } else {
+            4usize
+        };
+        if off >= 188 {
+            continue;
+        }
+        let payload = &pkt[off..188];
+
+        if pusi {
+            if let Some(existing) = pid_bufs.get_mut(&pid)
+                && drain_ts_audio_frames(existing, out, &mut detected_codec, &mut frames, false)?
+            {
+                selected_pid = Some(pid);
+            }
+            if payload.len() >= 9
+                && payload[0] == 0x00
+                && payload[1] == 0x00
+                && payload[2] == 0x01
+                && (0xC0..=0xDF).contains(&payload[3])
+            {
+                let pes_hdr_len = usize::from(payload[8]);
+                if let Some(es) = payload.get(9usize.saturating_add(pes_hdr_len)..) {
+                    let entry = pid_bufs.entry(pid).or_default();
+                    entry.extend_from_slice(es);
+                    if drain_ts_audio_frames(entry, out, &mut detected_codec, &mut frames, false)? {
+                        selected_pid = Some(pid);
+                    }
+                }
+            } else if selected_pid != Some(pid) {
+                pid_bufs.remove(&pid);
+            }
+        } else if let Some(entry) = pid_bufs.get_mut(&pid) {
+            entry.extend_from_slice(payload);
+            if drain_ts_audio_frames(entry, out, &mut detected_codec, &mut frames, false)? {
+                selected_pid = Some(pid);
+            }
+        }
+    }
+
+    if let Some(sel) = selected_pid {
+        if let Some(buf) = pid_bufs.get_mut(&sel) {
+            let _ = drain_ts_audio_frames(buf, out, &mut detected_codec, &mut frames, true)?;
+        }
+    } else {
+        for buf in pid_bufs.values_mut() {
+            if drain_ts_audio_frames(buf, out, &mut detected_codec, &mut frames, true)? {
+                break;
+            }
+        }
+    }
+
+    Ok(TsAudioExtract {
+        frames,
+        codec: detected_codec,
+    })
+}
+
+struct TsTempFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TsTempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 fn decode_stream_pcm<F>(
     input_path: &Path,
     opts: &AudioTranscodeOptions,
@@ -400,13 +654,43 @@ fn decode_stream_pcm<F>(
 where
     F: FnMut(&[f32], u32, u16) -> RuviResult<()>,
 {
-    let file = File::open(input_path).map_err(|err| {
-        RuviError::Filesystem(format!("failed opening {}: {err}", input_path.display()))
+    static TS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut _ts_guard: Option<TsTempFileGuard> = None;
+    let mut effective_path = input_path.to_path_buf();
+    let mut ext_override: Option<&'static str> = None;
+
+    if is_mpegts_file(input_path) {
+        let seq = TS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path =
+            std::env::temp_dir().join(format!("ruvic-ts-demux-{}-{seq}.bin", std::process::id()));
+        let extract = {
+            let tmp_file = File::create(&tmp_path)?;
+            let mut bw = BufWriter::with_capacity(64 * 1024, tmp_file);
+            let res = extract_ts_audio_stream(input_path, &mut bw)?;
+            bw.flush()?;
+            res
+        };
+        let guard = TsTempFileGuard {
+            path: tmp_path.clone(),
+        };
+        if extract.frames == 0 || extract.codec.is_none() {
+            return Ok(false);
+        }
+        _ts_guard = Some(guard);
+        effective_path = tmp_path;
+        ext_override = extract.codec;
+    }
+
+    let file = File::open(&effective_path).map_err(|err| {
+        RuviError::Filesystem(format!(
+            "failed opening {}: {err}",
+            effective_path.display()
+        ))
     })?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();
-    if let Some(ext) = input_path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = ext_override.or_else(|| input_path.extension().and_then(|e| e.to_str())) {
         hint.with_extension(ext);
     }
 

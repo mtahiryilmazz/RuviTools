@@ -56,5 +56,7 @@ pub struct MediaStream {
     pub codecs: Option<String>,
     pub frame_rate: Option<String>,
     pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_byte_range: Option<ByteRangeSpec>,
     pub payload: StreamPayload,
 }

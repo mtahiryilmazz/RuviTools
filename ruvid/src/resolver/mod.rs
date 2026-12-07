@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::domain::media_manifest::redact_sensitive_url;
 use crate::error::{RuviError, RuviResult};
+use crate::telemetry::{StageCallback, StageEvent, StageObserver};
 
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PLAYLIST_SEGMENTS: usize = 20_000;
@@ -78,9 +79,20 @@ pub struct ResolveContext {
     pub allow_private_net: bool,
     pub timeout: Duration,
     pub retry_count: u32,
+    pub stage_observer: Option<StageObserver>,
 }
 
 impl ResolveContext {
+    pub fn with_stage_observer(mut self, observer: Option<StageCallback>) -> Self {
+        self.stage_observer = observer.map(StageObserver);
+        self
+    }
+
+    pub fn emit_stage(&self, stage: &str, detail: impl AsRef<str>, percent_hint: Option<u8>) {
+        if let Some(ref obs) = self.stage_observer {
+            (obs.0)(StageEvent::new(stage, detail, percent_hint));
+        }
+    }
     pub fn build(
         user_agent: &str,
         connect_timeout_secs: u64,
@@ -119,9 +131,7 @@ impl ResolveContext {
         if !full_headers.contains_key(reqwest::header::ACCEPT) {
             full_headers.insert(
                 reqwest::header::ACCEPT,
-                reqwest::header::HeaderValue::from_static(
-                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                ),
+                reqwest::header::HeaderValue::from_static("*/*"),
             );
         }
         if !full_headers.contains_key(reqwest::header::ACCEPT_LANGUAGE) {
@@ -134,12 +144,6 @@ impl ResolveContext {
             full_headers.insert(
                 reqwest::header::ACCEPT_ENCODING,
                 reqwest::header::HeaderValue::from_static("identity"),
-            );
-        }
-        if !full_headers.contains_key("sec-fetch-mode") {
-            full_headers.insert(
-                reqwest::header::HeaderName::from_static("sec-fetch-mode"),
-                reqwest::header::HeaderValue::from_static("navigate"),
             );
         }
 
@@ -198,6 +202,7 @@ impl ResolveContext {
             allow_private_net: allow_priv,
             timeout: Duration::from_secs(request_timeout_secs),
             retry_count,
+            stage_observer: None,
         })
     }
 
@@ -258,14 +263,36 @@ impl ResolveContext {
     }
 
     pub async fn fetch_text_limited(&self, url: &str) -> RuviResult<(String, Url, String)> {
+        self.fetch_text_limited_inner(url, false).await
+    }
+
+    pub async fn fetch_html_limited(&self, url: &str) -> RuviResult<(String, Url, String)> {
+        self.fetch_text_limited_inner(url, true).await
+    }
+
+    async fn fetch_text_limited_inner(
+        &self,
+        url: &str,
+        html_nav: bool,
+    ) -> RuviResult<(String, Url, String)> {
         let parsed = self.validate_url(url)?;
         let cancel = tokio_util::sync::CancellationToken::new();
         crate::downloader::retry::run_with_retry(self.retry_count, &cancel, || {
             let parsed_c = parsed.clone();
             async move {
-                let resp = self
-                    .client
-                    .get(parsed_c)
+                let mut req = self.client.get(parsed_c);
+                if html_nav {
+                    if !self.custom_headers.contains_key(reqwest::header::ACCEPT) {
+                        req = req.header(
+                            reqwest::header::ACCEPT,
+                            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        );
+                    }
+                    if !self.custom_headers.contains_key("sec-fetch-mode") {
+                        req = req.header("sec-fetch-mode", "navigate");
+                    }
+                }
+                let resp = req
                     .send()
                     .await
                     .map_err(crate::downloader::retry::RetryableError::from_reqwest)?;

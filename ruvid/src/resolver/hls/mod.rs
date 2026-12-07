@@ -2,16 +2,19 @@ pub mod master_playlist;
 pub mod media_playlist;
 pub mod parser;
 
+use std::collections::{HashMap, HashSet};
+
 use url::Url;
 
 use crate::domain::media_source::{MediaSource, SourceKind};
+use crate::domain::stream::{MediaStream, StreamKind, StreamPayload};
 use crate::error::{RuviError, RuviResult};
 use crate::resolver::ResolveContext;
 
 pub const MAX_HLS_DEPTH: u8 = 3;
 
 pub async fn resolve_hls(
-    _ctx: &ResolveContext,
+    ctx: &ResolveContext,
     original_url: &str,
     playlist_url: &Url,
     body: &str,
@@ -30,7 +33,105 @@ pub async fn resolve_hls(
     }
 
     if master_playlist::is_master_playlist(body) {
-        master_playlist::parse_master_playlist(original_url, playlist_url, body)
+        let parsed =
+            master_playlist::parse_master_playlist_detailed(original_url, playlist_url, body)?;
+        let mut source = parsed.source;
+        if parsed.audio_renditions.is_empty() {
+            return Ok(source);
+        }
+
+        let mut probed_audio: HashMap<String, Option<media_playlist::ParsedMediaPlaylist>> =
+            HashMap::new();
+        let mut fmp4_audio_groups: HashSet<String> = HashSet::new();
+        for rend in &parsed.audio_renditions {
+            if !probed_audio.contains_key(&rend.uri) {
+                let res = fetch_and_parse_media_playlist(ctx, &rend.uri).await.ok();
+                probed_audio.insert(rend.uri.clone(), res);
+            }
+            if probed_audio
+                .get(&rend.uri)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|p| p.container_ext == "mp4")
+            {
+                fmp4_audio_groups.insert(rend.group_id.clone());
+            }
+        }
+
+        if fmp4_audio_groups.is_empty() {
+            return Ok(source);
+        }
+
+        let mut confirmed_groups: HashSet<String> = HashSet::new();
+        for (idx, stream) in source.streams.iter_mut().enumerate() {
+            let Some(group_id) = parsed
+                .variant_audio_groups
+                .get(idx)
+                .and_then(|g| g.as_ref())
+            else {
+                continue;
+            };
+            if !fmp4_audio_groups.contains(group_id) {
+                continue;
+            }
+            let StreamPayload::Hls { playlist_url, .. } = &stream.payload else {
+                continue;
+            };
+            if let Ok(v_parsed) = fetch_and_parse_media_playlist(ctx, playlist_url).await
+                && v_parsed.container_ext == "mp4"
+            {
+                stream.kind = StreamKind::Video;
+                stream.container = "mp4".to_string();
+                stream.init_byte_range = v_parsed.init_byte_range;
+                stream.payload = StreamPayload::Hls {
+                    playlist_url: playlist_url.clone(),
+                    init_segment_url: v_parsed.init_segment_url,
+                    segments: v_parsed.segments,
+                    is_vod: v_parsed.is_vod,
+                };
+                confirmed_groups.insert(group_id.clone());
+                source.default_ext = "mp4".to_string();
+            }
+        }
+
+        if !confirmed_groups.is_empty() {
+            let mut seen_audio: HashSet<(String, Option<String>)> = HashSet::new();
+            let mut audio_idx = 0usize;
+            for rend in &parsed.audio_renditions {
+                if !confirmed_groups.contains(&rend.group_id) {
+                    continue;
+                }
+                let Some(Some(a_parsed)) = probed_audio.get(&rend.uri) else {
+                    continue;
+                };
+                if a_parsed.container_ext != "mp4" {
+                    continue;
+                }
+                if !seen_audio.insert((rend.uri.clone(), rend.language.clone())) {
+                    continue;
+                }
+                source.streams.push(MediaStream {
+                    id: format!("hls-audio-{audio_idx}"),
+                    kind: StreamKind::Audio,
+                    container: "m4a".to_string(),
+                    width: None,
+                    height: None,
+                    bandwidth_bps: rend.is_default.then_some(1),
+                    codecs: None,
+                    frame_rate: None,
+                    language: rend.language.clone(),
+                    init_byte_range: a_parsed.init_byte_range,
+                    payload: StreamPayload::Hls {
+                        playlist_url: rend.uri.clone(),
+                        init_segment_url: a_parsed.init_segment_url.clone(),
+                        segments: a_parsed.segments.clone(),
+                        is_vod: a_parsed.is_vod,
+                    },
+                });
+                audio_idx += 1;
+            }
+        }
+
+        Ok(source)
     } else {
         let parsed = media_playlist::parse_media_playlist(playlist_url, body)?;
         let title = derive_hls_title(playlist_url);

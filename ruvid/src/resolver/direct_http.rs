@@ -142,16 +142,51 @@ pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
 }
 
 fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
+    let mut plain_fallback: Option<String> = None;
     for part in header_val.split(';') {
         let trimmed = part.trim();
-        if let Some(rest) = trimmed.strip_prefix("filename=") {
-            let unquoted = rest.trim().trim_matches('"');
-            if !unquoted.is_empty() {
-                return Some(unquoted.to_string());
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(idx) = lower.find("filename*=") {
+            if idx == 0 {
+                let raw = trimmed["filename*=".len()..].trim().trim_matches('"');
+                let encoded = raw
+                    .split_once('\'')
+                    .and_then(|(_, rest)| rest.split_once('\''))
+                    .map(|(_, val)| val)
+                    .unwrap_or(raw);
+                if let Some(decoded) = percent_decode_utf8(encoded) {
+                    let clean = decoded.trim();
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        } else if lower.starts_with("filename=") {
+            let unquoted = trimmed["filename=".len()..].trim().trim_matches('"');
+            if !unquoted.is_empty() && plain_fallback.is_none() {
+                plain_fallback = Some(unquoted.to_string());
             }
         }
     }
-    None
+    plain_fallback
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 pub fn resolve_direct_http_from_probe(original_url: &str, meta: HttpProbeMetadata) -> MediaSource {
@@ -171,6 +206,7 @@ pub fn resolve_direct_http_from_probe(original_url: &str, meta: HttpProbeMetadat
         codecs: None,
         frame_rate: None,
         language: None,
+        init_byte_range: None,
         payload: StreamPayload::DirectHttp {
             url: meta.final_url.to_string(),
             total_bytes: meta.total_bytes,
@@ -220,8 +256,15 @@ fn derive_title_and_ext(
         Some("video/webm") => "webm",
         Some("video/x-matroska") => "mkv",
         Some("video/quicktime") => "mov",
+        Some("video/x-flv") => "flv",
+        Some("video/mp2t") => "ts",
         Some("audio/mpeg") => "mp3",
         Some("audio/mp4") => "m4a",
+        Some("audio/aac") => "aac",
+        Some("audio/ogg" | "application/ogg") => "ogg",
+        Some("audio/opus") => "opus",
+        Some("audio/wav" | "audio/x-wav") => "wav",
+        Some("audio/webm") => "webm",
         Some("audio/flac") => "flac",
         _ => "bin",
     };

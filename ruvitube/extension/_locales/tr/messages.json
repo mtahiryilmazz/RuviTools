@@ -1,6 +1,6 @@
 {
   "extName": { "message": "RuviTube" },
-  "extDesc": { "message": "RuviTube v2.0 (RuviTools Saf Rust Motoru): YouTube videolarını ve seslerini indirin; seçtiğiniz zaman aralığını klip olarak kaydedin." },
+  "extDesc": { "message": "RuviTube v2.8 (RuviTools Saf Rust Motoru): Genel web medya yakalama, HLS/DASH, YouTube video/MP3 ve paralel indirme." },
 
   "btnClipTitle": { "message": "Zaman aralığı ile indir" },
   "clipTitle": { "message": "Kesit indir" },
@@ -64,8 +64,15 @@
   "popupOpenYoutube": { "message": "YouTube'da bir video açın" },
   "popupSettings": { "message": "Ayarlar" },
   "popupDownloads": { "message": "İndirilenler" },
-  "popupLast": { "message": "Son işler" },
+  "popupLast": { "message": "İndirme Kuyruğu" },
   "popupVersion": { "message": "Sürüm" },
+  "popupMediaHub": { "message": "Aktif Sekme Medya Merkezi" },
+  "popupScanPage": { "message": "Sayfayı Tara" },
+  "popupClearMedia": { "message": "Temizle" },
+  "popupDrmWarning": { "message": "DRM korumalı akış algılandı. RuviTube DRM korumalarını atlatmaz." },
+  "popupRetry": { "message": "Tekrar Dene" },
+  "popupCancel": { "message": "İptal" },
+  "popupOpen": { "message": "Aç" },
 
   "hostMissing": { "message": "Native Host bağlantısı kurulamadı. Kurulumu çalıştırın." }
 }

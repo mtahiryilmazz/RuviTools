@@ -133,3 +133,75 @@ async fn template_sanitizes_unsafe_filename_and_platform_html_resolves_og_video(
     assert_eq!(files.len(), 1);
     assert_eq!(std::fs::read(files[0].path()).unwrap(), media_bytes);
 }
+
+#[tokio::test]
+async fn direct_http_rfc5987_disposition_expanded_mimes_and_html5_sources() {
+    use ruvid::resolver::ResolveContext;
+    use ruvid::resolver::direct_http::probe_http_resource;
+    use ruvid::resolver::direct_http::resolve_direct_http_from_probe;
+    use ruvid::resolver::platform::extract_media_url_from_html;
+
+    let server = MockHttpServer::start().await;
+
+    let mut aac_route = RoutePayload::bytes(b"AAC_BYTES".to_vec(), "audio/aac");
+    aac_route.content_disposition = Some(
+        "attachment; filename=\"fallback.bin\"; filename*=UTF-8''My%20Track%20%28HQ%29.aac"
+            .to_string(),
+    );
+    server.set_route("/stream_disp", aac_route);
+
+    for (path, mime) in [
+        ("/m_ogg", "audio/ogg"),
+        ("/m_app_ogg", "application/ogg"),
+        ("/m_opus", "audio/opus"),
+        ("/m_wav", "audio/x-wav"),
+        ("/m_webm", "audio/webm"),
+        ("/m_flv", "video/x-flv"),
+        ("/m_ts", "video/mp2t"),
+    ] {
+        server.set_route(path, RoutePayload::bytes(b"DATA".to_vec(), mime));
+    }
+
+    let ctx = ResolveContext::build("ruvid-test/1.0", 5, 10, None, &[], true, 1).unwrap();
+    let disp_meta = probe_http_resource(&ctx, &format!("{}/stream_disp", server.base_url))
+        .await
+        .unwrap();
+    let disp_src =
+        resolve_direct_http_from_probe(&format!("{}/stream_disp", server.base_url), disp_meta);
+    assert_eq!(disp_src.title, "My Track (HQ)");
+    assert_eq!(disp_src.default_ext, "aac");
+
+    for (path, expected_ext) in [
+        ("/m_ogg", "ogg"),
+        ("/m_app_ogg", "ogg"),
+        ("/m_opus", "opus"),
+        ("/m_wav", "wav"),
+        ("/m_webm", "webm"),
+        ("/m_flv", "flv"),
+        ("/m_ts", "ts"),
+    ] {
+        let meta = probe_http_resource(&ctx, &format!("{}{path}", server.base_url))
+            .await
+            .unwrap();
+        let src = resolve_direct_http_from_probe(&format!("{}{path}", server.base_url), meta);
+        assert_eq!(src.default_ext, expected_ext, "mismatch for {path}");
+    }
+
+    let html_blob_then_https = r#"<video poster="/p.jpg"><source src="blob:https://example.com/abc"><source src="https://cdn.example.com/real.mp4"></video>"#;
+    assert_eq!(
+        extract_media_url_from_html(html_blob_then_https).as_deref(),
+        Some("https://cdn.example.com/real.mp4")
+    );
+
+    let html_audio = r#"<html><body><audio controls src="https://cdn.example.com/song.mp3"></audio></body></html>"#;
+    assert_eq!(
+        extract_media_url_from_html(html_audio).as_deref(),
+        Some("https://cdn.example.com/song.mp3")
+    );
+
+    let html_twitter = r#"<html><head><meta name="twitter:player:stream" content="https://cdn.example.com/tw.mp4"></head></html>"#;
+    assert_eq!(
+        extract_media_url_from_html(html_twitter).as_deref(),
+        Some("https://cdn.example.com/tw.mp4")
+    );
+}

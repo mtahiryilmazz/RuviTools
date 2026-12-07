@@ -1,8 +1,6 @@
 use std::path::PathBuf;
-use std::time::Duration;
 
 use crate::backend::MediaBackend;
-use crate::backend::ffmpeg::{FfmpegBackend, FfmpegLocations, locate_ffmpeg};
 use crate::backend::native::NativeMediaBackend;
 use crate::config::RuvicConfig;
 use crate::error::RuviResult;
@@ -29,8 +27,10 @@ pub fn select_backend(
     config: &RuvicConfig,
     overrides: &BackendOverrides,
 ) -> RuviResult<Box<dyn MediaBackend>> {
+    #[cfg(feature = "ffmpeg-backend")]
     if overrides.has_explicit_ffmpeg(config) {
-        let locations: FfmpegLocations = locate_ffmpeg(
+        use crate::backend::ffmpeg::{FfmpegBackend, locate_ffmpeg};
+        let locations = locate_ffmpeg(
             overrides.ffmpeg.as_deref(),
             overrides.ffprobe.as_deref(),
             config.backend.ffmpeg_path.as_deref(),
@@ -41,9 +41,11 @@ pub fn select_backend(
             .unwrap_or(config.backend.timeout_seconds);
         return Ok(Box::new(FfmpegBackend::new(
             locations,
-            Duration::from_secs(timeout_secs),
+            std::time::Duration::from_secs(timeout_secs),
         )));
     }
+    #[cfg(not(feature = "ffmpeg-backend"))]
+    let _ = (config, overrides);
 
     Ok(Box::new(NativeMediaBackend::new()))
 }

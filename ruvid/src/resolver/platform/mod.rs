@@ -61,35 +61,80 @@ pub fn extract_title_from_html(html: &str) -> Option<String> {
     }
 }
 
+fn is_usable_media_url(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && !lower.starts_with("blob:")
+        && !lower.starts_with("data:")
+        && !lower.starts_with("javascript:")
+        && !lower.starts_with('#')
+}
+
+fn is_http_url(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 pub fn extract_media_url_from_html(html: &str) -> Option<String> {
-    // 1. OpenGraph og:video / og:video:url / og:video:secure_url
+    let lower = html.to_ascii_lowercase();
+
+    // 1. OpenGraph og:video* and Twitter twitter:player:stream meta tags
     for marker in [
         "property=\"og:video:secure_url\"",
+        "property='og:video:secure_url'",
         "property=\"og:video:url\"",
+        "property='og:video:url'",
         "property=\"og:video\"",
         "property='og:video'",
+        "name=\"twitter:player:stream\"",
+        "name='twitter:player:stream'",
     ] {
-        if let Some(pos) = html.find(marker) {
+        if let Some(pos) = lower.find(marker) {
             let tag_start = html[..pos].rfind('<').unwrap_or(pos);
             if let Some(tag_end) = html[pos..].find('>') {
                 let tag = &html[tag_start..pos + tag_end];
-                if let Some(content) = extract_attr(tag, "content") {
+                if let Some(content) = extract_attr(tag, "content")
+                    && is_usable_media_url(&content)
+                {
                     return Some(content);
                 }
             }
         }
     }
 
-    // 2. HTML5 <video src="..."> or <source src="...">
-    for tag_name in ["<video", "<source"] {
-        if let Some(pos) = html.to_ascii_lowercase().find(tag_name)
-            && let Some(end) = html[pos..].find('>')
-        {
-            let tag = &html[pos..pos + end];
-            if let Some(src) = extract_attr(tag, "src") {
-                return Some(src);
+    // 2. HTML5 <video src="...">, <audio src="...">, and <source src="...">
+    // Prefer non-blob http(s) URLs first, then non-blob relative URLs.
+    let mut relative_fallback: Option<String> = None;
+    for tag_name in ["<video", "<audio", "<source"] {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = lower[search_from..].find(tag_name) {
+            let pos = search_from + rel_pos;
+            let after_name = pos + tag_name.len();
+            search_from = after_name;
+            let boundary_ok = html[after_name..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/');
+            if !boundary_ok {
+                continue;
+            }
+            if let Some(end) = html[pos..].find('>') {
+                let tag = &html[pos..pos + end];
+                if let Some(src) = extract_attr(tag, "src")
+                    && is_usable_media_url(&src)
+                {
+                    if is_http_url(&src) {
+                        return Some(src);
+                    }
+                    if relative_fallback.is_none() {
+                        relative_fallback = Some(src);
+                    }
+                }
             }
         }
+    }
+    if let Some(rel) = relative_fallback {
+        return Some(rel);
     }
 
     // 3. JSON-LD "contentUrl": "..."
@@ -100,7 +145,10 @@ pub fn extract_media_url_from_html(html: &str) -> Option<String> {
             if let Some(quoted) = after_colon.strip_prefix('"')
                 && let Some(end) = quoted.find('"')
             {
-                return Some(quoted[..end].to_string());
+                let candidate = quoted[..end].trim();
+                if is_usable_media_url(candidate) {
+                    return Some(candidate.to_string());
+                }
             }
         }
     }
@@ -109,10 +157,13 @@ pub fn extract_media_url_from_html(html: &str) -> Option<String> {
 }
 
 fn extract_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower_tag = tag.to_ascii_lowercase();
+    let lower_attr = attr_name.to_ascii_lowercase();
     for quote in ['"', '\''] {
-        let needle = format!("{attr_name}={quote}");
-        if let Some(pos) = tag.find(&needle) {
-            let after = &tag[pos + needle.len()..];
+        let needle = format!("{lower_attr}={quote}");
+        if let Some(pos) = lower_tag.find(&needle) {
+            let val_start = pos + needle.len();
+            let after = &tag[val_start..];
             if let Some(end) = after.find(quote) {
                 let val = after[..end].trim();
                 if !val.is_empty() {

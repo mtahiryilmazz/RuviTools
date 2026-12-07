@@ -395,7 +395,7 @@ async fn handle_doctor(
     overrides: &BackendOverrides,
     json_mode: bool,
 ) -> RuviResult<()> {
-    let explicit_ffmpeg = overrides.has_explicit_ffmpeg(config);
+    let explicit_ffmpeg = cfg!(feature = "ffmpeg-backend") && overrides.has_explicit_ffmpeg(config);
     let discovered = try_locate_ffmpeg(
         overrides.ffmpeg.as_deref(),
         overrides.ffprobe.as_deref(),

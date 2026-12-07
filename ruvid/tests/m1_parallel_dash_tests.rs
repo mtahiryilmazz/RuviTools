@@ -42,6 +42,7 @@ fn select_stream_pair_returns_none_for_muxed_video_audio() {
             codecs: Some("avc1.42001E,mp4a.40.2".to_string()),
             frame_rate: Some("30".to_string()),
             language: None,
+            init_byte_range: None,
             payload: StreamPayload::DirectHttp {
                 url: "http://example.com/360p.mp4".to_string(),
                 total_bytes: Some(5_000_000),
@@ -60,6 +61,7 @@ fn select_stream_pair_returns_none_for_muxed_video_audio() {
             codecs: Some("avc1.64001F,mp4a.40.2".to_string()),
             frame_rate: Some("30".to_string()),
             language: None,
+            init_byte_range: None,
             payload: StreamPayload::DirectHttp {
                 url: "http://example.com/720p.mp4".to_string(),
                 total_bytes: Some(15_000_000),
@@ -94,6 +96,7 @@ fn select_stream_pair_resolves_4k_8k_and_compatible_audio() {
             codecs: Some("avc1.64001F,mp4a.40.2".to_string()),
             frame_rate: Some("30".to_string()),
             language: None,
+            init_byte_range: None,
             payload: StreamPayload::DirectHttp {
                 url: "http://example.com/720p.mp4".to_string(),
                 total_bytes: Some(15_000_000),
@@ -113,6 +116,7 @@ fn select_stream_pair_resolves_4k_8k_and_compatible_audio() {
             codecs: Some("avc1.640028".to_string()),
             frame_rate: Some("30".to_string()),
             language: None,
+            init_byte_range: None,
             payload: StreamPayload::DirectHttp {
                 url: "http://example.com/1080p.mp4".to_string(),
                 total_bytes: Some(45_000_000),
@@ -132,6 +136,7 @@ fn select_stream_pair_resolves_4k_8k_and_compatible_audio() {
             codecs: Some("vp9".to_string()),
             frame_rate: Some("60".to_string()),
             language: None,
+            init_byte_range: None,
             payload: StreamPayload::DirectHttp {
                 url: "http://example.com/4k.webm".to_string(),
                 total_bytes: Some(150_000_000),
@@ -151,6 +156,7 @@ fn select_stream_pair_resolves_4k_8k_and_compatible_audio() {
             codecs: Some("av01.0.12M.08".to_string()),
             frame_rate: Some("60".to_string()),
             language: None,
+            init_byte_range: None,
             payload: StreamPayload::DirectHttp {
                 url: "http://example.com/8k.webm".to_string(),
                 total_bytes: Some(300_000_000),
@@ -170,6 +176,7 @@ fn select_stream_pair_resolves_4k_8k_and_compatible_audio() {
             codecs: Some("mp4a.40.2".to_string()),
             frame_rate: None,
             language: Some("en".to_string()),
+            init_byte_range: None,
             payload: StreamPayload::DirectHttp {
                 url: "http://example.com/audio.m4a".to_string(),
                 total_bytes: Some(4_000_000),
@@ -189,6 +196,7 @@ fn select_stream_pair_resolves_4k_8k_and_compatible_audio() {
             codecs: Some("opus".to_string()),
             frame_rate: None,
             language: Some("en".to_string()),
+            init_byte_range: None,
             payload: StreamPayload::DirectHttp {
                 url: "http://example.com/audio.webm".to_string(),
                 total_bytes: Some(5_000_000),
@@ -426,6 +434,7 @@ fn dual_stream_handoff_manifest_structure() {
         codecs: Some("avc1.640028".to_string()),
         frame_rate: Some("30".to_string()),
         language: None,
+        init_byte_range: None,
         payload: StreamPayload::DirectHttp {
             url: "https://googlevideo.com/videoplayback?v=1".to_string(),
             total_bytes: Some(40_000_000),
@@ -445,6 +454,7 @@ fn dual_stream_handoff_manifest_structure() {
         codecs: Some("mp4a.40.2".to_string()),
         frame_rate: None,
         language: Some("en".to_string()),
+        init_byte_range: None,
         payload: StreamPayload::DirectHttp {
             url: "https://googlevideo.com/videoplayback?a=1".to_string(),
             total_bytes: Some(4_000_000),
