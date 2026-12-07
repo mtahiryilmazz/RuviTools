@@ -221,6 +221,40 @@ pub async fn execute_download_with_control(
             || (allow_priv && u.query_pairs().any(|(k, v)| k == "v" && !v.is_empty()))
     });
 
+    let is_loopback_url = url::Url::parse(&job.url).ok().is_some_and(|u| {
+        u.host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1")
+    });
+
+    if !is_loopback_url
+        && std::env::var_os("RUVID_SOURCE_ADDRESS").is_none()
+        && let Some(cached) = crate::storage::route_cache::lookup_route(&job.url)
+        && let Some(ref ip_str) = cached.local_wan_ip
+        && let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>()
+        && crate::resolver::local_wan_ipv4_candidates().contains(&ip)
+    {
+        crate::resolver::set_preferred_local_ipv4(Some(ip));
+        emit_stage(
+            &on_stage,
+            "route_cache",
+            format!("Veritabanından kayıtlı WAN arayüzü kullanılıyor: {ip}"),
+            None,
+        );
+    }
+
+    let record_working_route = |url: &str| {
+        if is_loopback_url {
+            return;
+        }
+        let client_name = if is_yt {
+            crate::resolver::platform::youtube::last_selected_innertube_client()
+        } else {
+            None
+        };
+        let wan_ip = crate::resolver::get_preferred_local_ipv4().map(|ip| ip.to_string());
+        crate::storage::route_cache::record_success(url, client_name, wan_ip.as_deref());
+    };
+
     emit_stage(
         &on_stage,
         "resolve",
@@ -240,6 +274,7 @@ pub async fn execute_download_with_control(
     .await
     {
         Ok(outcome) => {
+            record_working_route(&job.url);
             emit_stage(
                 &on_stage,
                 "done",
@@ -260,11 +295,6 @@ pub async fn execute_download_with_control(
             return Err(err);
         }
     };
-
-    let is_loopback_url = url::Url::parse(&job.url).ok().is_some_and(|u| {
-        u.host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1")
-    });
 
     // If the default WAN interface is throttled or IP-blocked by YouTube's edge node (HTTP 403),
     // automatically fail over across available local WAN interfaces on multi-homed systems first
@@ -301,6 +331,7 @@ pub async fn execute_download_with_control(
             .await
             {
                 Ok(outcome) => {
+                    record_working_route(&job.url);
                     emit_stage(
                         &on_stage,
                         "done",
@@ -365,6 +396,7 @@ pub async fn execute_download_with_control(
         .await
         {
             Ok(outcome) => {
+                record_working_route(&job.url);
                 emit_stage(
                     &on_stage,
                     "done",
@@ -548,6 +580,11 @@ async fn execute_download_inner(
         select_download_candidates(&source.streams, &job.format_spec, job.audio_lang.as_deref())?
     };
 
+    let is_loopback_inner = url::Url::parse(&job.url).ok().is_some_and(|u| {
+        u.host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1")
+    });
+    let mut consecutive_403 = 0usize;
     let total_candidates = candidates.len();
     for (cand_idx, candidate) in candidates.into_iter().enumerate() {
         check_cancelled(external_cancel.as_ref(), "candidate loop")?;
@@ -972,6 +1009,10 @@ async fn execute_download_inner(
                 if msg.contains("403") && cand_idx + 1 < total_candidates =>
             {
                 emit_stage(&on_stage, "http_status", msg.clone(), None);
+                consecutive_403 += 1;
+                if !is_loopback_inner && consecutive_403 >= 2 {
+                    return Err(RuviError::Network(msg.clone()));
+                }
                 continue;
             }
             Err(err) => return Err(err),

@@ -2,6 +2,7 @@ pub mod atomic_commit;
 pub mod checkpoint;
 pub mod naming;
 pub mod output;
+pub mod route_cache;
 pub mod temp_files;
 
 pub use atomic_commit::commit_part_file;

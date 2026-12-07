@@ -127,8 +127,24 @@ pub async fn resolve_youtube_from_html_for_spec(
             ];
             let mut ordered_profiles: Vec<InnertubeClient> = Vec::with_capacity(base_order.len());
             if !is_loopback
+                && let Some(rec) = crate::storage::route_cache::lookup_route(raw_url)
+                && let Some(ref cname) = rec.innertube_client
+                && let Some(cached) = InnertubeClient::from_name(cname)
+            {
+                ctx.emit_stage(
+                    "route_cache",
+                    format!(
+                        "Veritabanından kayıtlı yöntem deneniyor: {}",
+                        cached.client_name()
+                    ),
+                    None,
+                );
+                ordered_profiles.push(cached);
+            }
+            if !is_loopback
                 && let Ok(guard) = LAST_WORKING_CLIENT.lock()
                 && let Some(cached) = *guard
+                && !ordered_profiles.contains(&cached)
             {
                 ordered_profiles.push(cached);
             }
@@ -187,6 +203,7 @@ pub async fn resolve_youtube_from_html_for_spec(
                                         {
                                             *guard = Some(profile);
                                         }
+                                        set_last_selected_innertube_client(Some(profile));
                                         return Ok(Some(src.clone()));
                                     }
                                     ctx.emit_stage(
@@ -407,6 +424,22 @@ async fn probe_stream_not_forbidden_for_spec(
         && probe_single_stream_url(ctx, video_candidate, user_agent).await
 }
 
+static LAST_SELECTED_CLIENT: std::sync::Mutex<Option<InnertubeClient>> =
+    std::sync::Mutex::new(None);
+
+fn set_last_selected_innertube_client(client: Option<InnertubeClient>) {
+    if let Ok(mut guard) = LAST_SELECTED_CLIENT.lock() {
+        *guard = client;
+    }
+}
+
+pub fn last_selected_innertube_client() -> Option<&'static str> {
+    LAST_SELECTED_CLIENT
+        .lock()
+        .ok()
+        .and_then(|g| g.map(|c| c.client_name()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InnertubeClient {
     AndroidVr,
@@ -417,6 +450,17 @@ enum InnertubeClient {
 }
 
 impl InnertubeClient {
+    fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "ANDROID_VR" => Some(Self::AndroidVr),
+            "IOS" => Some(Self::Ios),
+            "ANDROID" => Some(Self::Android),
+            "WEB_EMBEDDED_PLAYER" => Some(Self::WebEmbedded),
+            "TVHTML5" => Some(Self::TvHtml5),
+            _ => None,
+        }
+    }
+
     fn client_name(self) -> &'static str {
         match self {
             Self::AndroidVr => "ANDROID_VR",
