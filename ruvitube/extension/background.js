@@ -634,7 +634,7 @@ async function onNativeEvent(msg) {
   }
 
   if (msg.percent !== undefined || msg.status) {
-    if (msg.stageDetail || msg.status) {
+    if ((msg.stageDetail || msg.status) && msg.stage !== 'ruvic_convert') {
       const detail = (msg.stage ? '[' + msg.stage + '] ' : '') + (msg.stageDetail || msg.status);
       appendLog(/403|hata|error|fail|kesildi/i.test(detail) ? 'warn' : 'info', jobId.slice(0, 8), detail);
     }

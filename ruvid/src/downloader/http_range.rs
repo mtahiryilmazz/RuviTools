@@ -695,9 +695,9 @@ async fn download_single_stream(
         async move {
             let parsed = ctx.validate_url(url).map_err(RetryableError::Permanent)?;
             let mut req = ctx.client.get(parsed);
-            // Signed non-svpuc YouTube CDN / rqh=1 URLs require a Range header to avoid HTTP 403;
-            // svpuc=1 and plain direct HTTP single-stream downloads must send one plain GET.
-            if !url.contains("svpuc=1") && (is_ephemeral_signed_url(url) || url.contains("rqh=1")) {
+            // YouTube CDN URLs with `rqh=1` (including `c=IOS`/`c=ANDROID` `svpuc=1&rqh=1`)
+            // require a `Range` header to avoid HTTP 403; send one single Range GET.
+            if url.contains("rqh=1") || (!url.contains("svpuc=1") && is_ephemeral_signed_url(url)) {
                 let range_spec = match expected_total {
                     Some(t) if t > 0 => format!("bytes=0-{}", t - 1),
                     _ => "bytes=0-".to_string(),
