@@ -1,4 +1,4 @@
-﻿# RuviTube — All-in-One PowerShell Kurulumu (irm | iex uyumlu)
+# RuviTube — All-in-One PowerShell Kurulumu (irm | iex uyumlu)
 # UTF-8 BOM
 
 $ErrorActionPreference = 'Stop'
@@ -11,12 +11,12 @@ Write-Host 'RuviTube All-in-One Kurulumu baslatiliyor...' -ForegroundColor Cyan
 
 $AppDir       = Join-Path $env:LOCALAPPDATA 'RuviTube'
 $ExtDir       = Join-Path $AppDir 'extension'
-$NativeExe    = Join-Path $AppDir 'NativeHost.exe'
+$NativeExe    = Join-Path $AppDir 'ruvihost.exe'
 $HostName     = 'com.ruvitube.nativehost'
 $ExtId        = 'npbogohemcamnnhpmbnialffkfkbeimn'
 $FirefoxExtId = 'ruvitube@ruvitools.dev'
 $BaseUrl      = 'https://github.com/mtahiryilmazz/RuviTools/releases/latest/download'
-$Tools        = @('NativeHost.exe', 'ruvid.exe', 'ruvic.exe')
+$Tools        = @('ruvihost.exe', 'ruvid.exe', 'ruvic.exe')
 
 New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 

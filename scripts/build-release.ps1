@@ -22,7 +22,7 @@ $ExtensionVersion = (Get-Content -LiteralPath (Join-Path $RepoRoot 'ruvitube\ext
 $Crates = @(
   @{ Name = 'ruvid'; Bin = 'ruvid.exe' },
   @{ Name = 'ruvic'; Bin = 'ruvic.exe' },
-  @{ Name = 'ruvi-native-host'; Bin = 'NativeHost.exe' },
+  @{ Name = 'ruvi-native-host'; Bin = 'ruvihost.exe' },
   @{ Name = 'ruvi-gui'; Bin = 'ruvi-studio.exe' }
 )
 
@@ -58,7 +58,7 @@ foreach ($c in $Crates) {
   Copy-Item -LiteralPath $builtExe -Destination (Join-Path $BinStage $c.Bin) -Force
 }
 
-foreach ($tool in @('NativeHost.exe', 'ruvid.exe', 'ruvic.exe')) {
+foreach ($tool in @('ruvihost.exe', 'ruvid.exe', 'ruvic.exe')) {
   $src = Join-Path $BinStage $tool
   $dst = Join-Path $RuviTubeBin $tool
   Copy-Item -LiteralPath $src -Destination $dst -Force
@@ -70,12 +70,12 @@ foreach ($tool in @('NativeHost.exe', 'ruvid.exe', 'ruvic.exe')) {
   Write-Host "[SYNC] ruvitube/bin/$tool SHA256=$hDst" -ForegroundColor Green
 }
 
-# Write Native Messaging manifests for MSI installation (relative path resolves beside NativeHost.exe)
+# Write Native Messaging manifests for MSI installation (relative path resolves beside ruvihost.exe)
 $chromeHostManifest = @'
 {
   "name": "com.ruvitube.nativehost",
   "description": "RuviTube native host",
-  "path": "NativeHost.exe",
+  "path": "ruvihost.exe",
   "type": "stdio",
   "allowed_origins": ["chrome-extension://npbogohemcamnnhpmbnialffkfkbeimn/"]
 }
@@ -84,7 +84,7 @@ $firefoxHostManifest = @'
 {
   "name": "com.ruvitube.nativehost",
   "description": "RuviTube native host",
-  "path": "NativeHost.exe",
+  "path": "ruvihost.exe",
   "type": "stdio",
   "allowed_extensions": ["ruvitube@ruvitools.dev"]
 }
@@ -121,7 +121,7 @@ Compress-Archive -Path (Join-Path $firefoxExtStage '*') -DestinationPath $firefo
 Copy-Item -LiteralPath (Join-Path $BinStage 'ruvi-studio.exe') -Destination $PortableStage -Force
 Copy-Item -LiteralPath (Join-Path $BinStage 'ruvid.exe') -Destination $PortableStage -Force
 Copy-Item -LiteralPath (Join-Path $BinStage 'ruvic.exe') -Destination $PortableStage -Force
-Copy-Item -LiteralPath (Join-Path $BinStage 'NativeHost.exe') -Destination $PortableStage -Force
+Copy-Item -LiteralPath (Join-Path $BinStage 'ruvihost.exe') -Destination $PortableStage -Force
 foreach ($doc in @('README.md', 'BENCHMARK_REPORT.md')) {
   $docPath = Join-Path $RepoRoot $doc
   if (Test-Path -LiteralPath $docPath -PathType Leaf) {

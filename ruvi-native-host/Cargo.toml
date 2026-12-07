@@ -7,7 +7,7 @@ rust-version = "1.85"
 description = "GeTube v2.0 Pure-Rust Chrome Native Messaging Host powered in-process by ruvid and ruvic"
 
 [[bin]]
-name = "NativeHost"
+name = "ruvihost"
 path = "src/main.rs"
 
 [features]

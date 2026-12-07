@@ -1,4 +1,4 @@
-﻿# RuviTube — kurulum çekirdeği (konsol + GUI + başlatıcı tarafından paylaşılır)
+# RuviTube — kurulum çekirdeği (konsol + GUI + başlatıcı tarafından paylaşılır)
 # Doğrudan çalıştırılmaz; Install.ps1 / Install-GUI.ps1 / launch.ps1 dot-source eder.
 # UTF-8 BOM
 
@@ -13,7 +13,7 @@ if (-not $Windir) { $Windir = 'C:\Windows' }
 
 $AppDir           = Join-Path $LocalAppData $AppName
 $ExtDir           = Join-Path $AppDir 'extension'
-$NativeExe        = Join-Path $AppDir 'NativeHost.exe'
+$NativeExe        = Join-Path $AppDir 'ruvihost.exe'
 $HostName         = 'com.ruvitube.nativehost'
 $ExtId            = 'npbogohemcamnnhpmbnialffkfkbeimn'
 $FirefoxExtId     = 'ruvitube@ruvitools.dev'
@@ -99,7 +99,7 @@ function Ensure-RuviEngine{
     }
   }
 
-  foreach($tool in @('NativeHost.exe','ruvid.exe','ruvic.exe')){
+  foreach($tool in @('ruvihost.exe','ruvid.exe','ruvic.exe')){
     $src = Join-Path $binDir $tool
     $dst = Join-Path $AppDir $tool
     if(Test-Path -LiteralPath $src -PathType Leaf){
@@ -431,7 +431,7 @@ function Invoke-Install{
   Invoke-Log '[4/5] Kurulum doğrulanıyor'
   Clear-Staging
   if(!(Test-Path (Join-Path $AppDir 'ruvid.exe')) -or !(Test-Path (Join-Path $AppDir 'ruvic.exe')) -or !(Test-Path $NativeExe)){
-    throw 'Kurulum doğrulaması başarısız: ruvid.exe, ruvic.exe veya NativeHost.exe eksik.'
+    throw 'Kurulum doğrulaması başarısız: ruvid.exe, ruvic.exe veya ruvihost.exe eksik.'
   }
 
   Invoke-Log '[5/5] Eklenti Chrome''a yükleniyor'
@@ -473,7 +473,7 @@ function Invoke-Uninstall{
   $ffReg = "HKCU:\Software\Mozilla\NativeMessagingHosts\$HostName"
   if (Test-Path $ffReg) { Remove-Item $ffReg -Recurse -Force; Invoke-Log "  ✓ Firefox kayıt defteri girdisi silindi: $HostName" }
 
-  Get-Process -Name 'NativeHost' -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-Process -Name 'ruvihost','NativeHost' -ErrorAction SilentlyContinue | ForEach-Object {
     try { $_.Kill(); Invoke-Log "  ✓ Çalışan süreç kapatıldı: $($_.Id)" } catch {}
   }
 

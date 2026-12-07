@@ -3,7 +3,7 @@
  *
  * Tests against SPEC.md (§6, §7.3, §9.2):
  *  1. Unpacked MV3 extension loads cleanly in real Chromium with ID npbogohemcamnnhpmbnialffkfkbeimn.
- *  2. NativeHost.exe (via silent @echo off .cmd wrapper + temporary HKCU Chrome & Chromium
+ *  2. ruvihost.exe (via silent @echo off .cmd wrapper + temporary HKCU Chrome & Chromium
  *     NativeMessagingHosts entries, backed up & restored in finally) reports connected host status.
  *  3. General media detection (MP4, WAV/M4A, HLS .m3u8+.ts, VTT subtitle) + download & magic bytes.
  *  4. YouTube flow UI controls (mode switch, probe-btn, quality-select, format-select,
@@ -25,7 +25,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const EXTENSION_DIR = path.resolve(REPO_ROOT, 'ruvitube', 'extension');
-const NATIVE_HOST_EXE = path.resolve(REPO_ROOT, 'ruvitube', 'bin', 'NativeHost.exe');
+const NATIVE_HOST_EXE = path.resolve(REPO_ROOT, 'ruvitube', 'bin', 'ruvihost.exe');
 const EXPECTED_EXTENSION_ID = 'npbogohemcamnnhpmbnialffkfkbeimn';
 const NATIVE_HOST_NAME = 'com.ruvitube.nativehost';
 
@@ -742,7 +742,7 @@ async function run() {
   assert.ok(fs.existsSync(EXTENSION_DIR), `Missing extension directory: ${EXTENSION_DIR}`);
   assert.ok(
     fs.existsSync(NATIVE_HOST_EXE),
-    `Missing compiled NativeHost.exe at ${NATIVE_HOST_EXE} (build & sync ruvitube/bin first)`,
+    `Missing compiled ruvihost.exe at ${NATIVE_HOST_EXE} (build & sync ruvitube/bin first)`,
   );
 
   const { chromium } = loadPlaywright();
@@ -1144,7 +1144,7 @@ async function run() {
     for (const [key, backup] of regBackups.entries()) {
       restoreRegKey(key, backup);
     }
-    // Brief retry for Windows file handle release on NativeHost.exe
+    // Brief retry for Windows file handle release on ruvihost.exe
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         fs.rmSync(tempRoot, { recursive: true, force: true });
