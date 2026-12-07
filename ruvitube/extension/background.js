@@ -10,6 +10,8 @@
 const HOST = 'com.ruvitube.nativehost';
 const ALL_IN_ONE_URL = 'https://raw.githubusercontent.com/mtahiryilmazz/RuviTools/main/ruvitube/installer/RuviTube-AllInOne.cmd';
 const JOBS_KEY = 'ruvitube.jobs';
+const LOGS_KEY = 'ruvitube.logs';
+const MAX_LOGS = 120;
 const SETTINGS_KEY = 'ruvitube.settings';
 const TAB_MEDIA_KEY = 'ruvitube.tabMedia';
 const DISABLE_UPDATE_KEY = 'ruvitube.disableUpdateCheck';
@@ -31,6 +33,38 @@ const AUDIO_QUALITIES = ['320kbps', '256kbps', '192kbps', '128kbps', 'vbr', 'ori
 const MEDIA_TYPES = ['Video', 'MP4', 'WEBM', 'MP3', 'M4A', 'OPUS', 'WAV', 'AAC', 'Original', 'SUBTITLE'];
 
 let jobsCache = null;
+let logsCache = null;
+let lastLogSig = '';
+
+function formatLogTime(ts) {
+  const d = new Date(ts);
+  const p = n => (n < 10 ? '0' : '') + n;
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+async function getLogs() {
+  if (logsCache) return logsCache;
+  try {
+    const stored = await chrome.storage.session.get(LOGS_KEY);
+    logsCache = Array.isArray(stored && stored[LOGS_KEY]) ? stored[LOGS_KEY] : [];
+  } catch (_) {
+    logsCache = [];
+  }
+  return logsCache;
+}
+
+async function appendLog(level, source, text) {
+  const msg = String(text || '').trim();
+  if (!msg) return;
+  const sig = level + '|' + source + '|' + msg;
+  if (sig === lastLogSig) return;
+  lastLogSig = sig;
+  const logs = await getLogs();
+  logs.push({ ts: Date.now(), time: formatLogTime(Date.now()), level, source: String(source || 'bg'), text: msg.slice(0, 320) });
+  if (logs.length > MAX_LOGS) logs.splice(0, logs.length - MAX_LOGS);
+  logsCache = logs;
+  chrome.storage.session.set({ [LOGS_KEY]: logs }).catch(() => {});
+}
 let tabMediaCache = null;
 let lock = Promise.resolve();
 let mediaLock = Promise.resolve();
@@ -580,6 +614,13 @@ async function onNativeEvent(msg) {
   }
 
   if (msg.done) {
+    appendLog(
+      msg.ok === false ? 'error' : 'ok',
+      jobId.slice(0, 8),
+      msg.ok === false
+        ? (msg.error || msg.status || 'Hata')
+        : ('Tamamlandı: ' + (msg.fileName || job.label || ''))
+    );
     await finishJob(jobId, {
       ok: msg.ok !== false,
       percent: msg.ok === false ? 0 : (typeof msg.percent === 'number' ? msg.percent : (job.percent || 100)),
@@ -593,6 +634,10 @@ async function onNativeEvent(msg) {
   }
 
   if (msg.percent !== undefined || msg.status) {
+    if (msg.stageDetail || msg.status) {
+      const detail = (msg.stage ? '[' + msg.stage + '] ' : '') + (msg.stageDetail || msg.status);
+      appendLog(/403|hata|error|fail|kesildi/i.test(detail) ? 'warn' : 'info', jobId.slice(0, 8), detail);
+    }
     const updated = await patchJob(jobId, {
       percent: typeof msg.percent === 'number' ? msg.percent : job.percent,
       status: msg.status || job.status,
@@ -1289,6 +1334,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       for (const p of promoted) startNativeJob(p);
       return { ok: true, count: entries.length };
     })().then(sendResponse).catch(error => sendResponse({ ok: false, error: error.message || 'Liste indirilemedi.' }));
+    return true;
+  }
+
+  if (message.action === 'get_logs') {
+    getLogs().then(logs => sendResponse({ ok: true, logs })).catch(() => sendResponse({ ok: true, logs: [] }));
+    return true;
+  }
+
+  if (message.action === 'clear_logs') {
+    logsCache = [];
+    lastLogSig = '';
+    chrome.storage.session.set({ [LOGS_KEY]: [] }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
     return true;
   }
 

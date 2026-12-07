@@ -271,9 +271,10 @@ pub async fn download_direct_http(
     let is_svpuc = url.contains("svpuc=1");
     let is_audio_stream = plan.stream.kind == crate::domain::stream::StreamKind::Audio;
     let is_small_audio = is_audio_stream && total_bytes.is_some_and(|t| t <= 8 * 1024 * 1024);
-    let force_single_stream = !can_parallel_range
-        || is_small_audio
-        || (is_svpuc && (is_audio_stream || total_bytes.is_some_and(|t| t <= 8 * 1024 * 1024)));
+    // YouTube `svpuc=1` (iOS/Android) signed URLs reject repeated Range requests
+    // mid-transfer (e.g. HTTP 403 on chunk 25) regardless of stream size; stream
+    // them in one plain keep-alive GET instead of slicing into sequential chunks.
+    let force_single_stream = !can_parallel_range || is_small_audio || is_svpuc;
 
     if force_single_stream {
         if !plan.resume {

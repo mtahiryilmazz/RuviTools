@@ -632,3 +632,27 @@ select:focus, .input:focus {
 .studio-footer .btn {
   flex: 1;
 }
+
+/* Live Background Log Panel */
+.log-hub > summary { list-style: none; cursor: pointer; margin-bottom: 0; }
+.log-hub > summary::-webkit-details-marker { display: none; }
+.log-hub[open] > summary { margin-bottom: 8px; }
+.log-summary-right { display: flex; align-items: center; gap: 6px; }
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 165px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  font: 10.5px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.log-row { display: grid; grid-template-columns: 52px 54px 1fr; gap: 6px; word-break: break-word; }
+.log-ts { color: var(--muted); }
+.log-src { color: var(--stream); }
+.log-row.warn .log-txt { color: #f59e0b; }
+.log-row.error .log-txt { color: var(--danger); }
+.log-row.ok .log-txt { color: var(--audio); }
