@@ -71,7 +71,55 @@ let mediaLock = Promise.resolve();
 const nativePorts = new Map();
 const headerCache = new Map();
 const downloadIndex = new Map();
+const ytDirectStreams = new Map();
+const pendingRpc = new Map();
+let sharedHostPort = null;
 let hasPendingUpdate = false;
+const YT_DIRECT_TTL_MS = 15 * 60 * 1000;
+
+async function getCookieHeaderForUrl(url) {
+  if (!chrome.cookies || typeof chrome.cookies.getAll !== 'function') return '';
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return '';
+  try {
+    const list = await chrome.cookies.getAll({ url });
+    if (!Array.isArray(list) || list.length === 0) return '';
+    let out = '';
+    for (const c of list) {
+      if (!c || !c.name) continue;
+      const part = `${c.name}=${c.value || ''}`;
+      const next = out ? `${out}; ${part}` : part;
+      if (next.length > 16384) break;
+      out = next;
+    }
+    return out;
+  } catch (_) {
+    return '';
+  }
+}
+
+function recordYtDirectStream(tabId, rawUrl) {
+  if (tabId < 0 || typeof rawUrl !== 'string') return;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (_) {
+    return;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!(host === 'googlevideo.com' || host.endsWith('.googlevideo.com'))) return;
+  if (parsed.pathname !== '/videoplayback') return;
+  const mime = (parsed.searchParams.get('mime') || '').toLowerCase();
+  parsed.searchParams.delete('range');
+  parsed.searchParams.delete('rn');
+  parsed.searchParams.delete('rbuf');
+  const cleanUrl = parsed.toString();
+  const entry = ytDirectStreams.get(tabId) || { videoUrl: '', audioUrl: '', updatedAt: 0 };
+  if (mime.startsWith('audio/')) entry.audioUrl = cleanUrl;
+  else if (mime.startsWith('video/')) entry.videoUrl = cleanUrl;
+  else return;
+  entry.updatedAt = Date.now();
+  ytDirectStreams.set(tabId, entry);
+}
 
 function withLock(fn) {
   const run = lock.then(fn, fn);
@@ -338,10 +386,7 @@ async function patchJob(jobId, patch) {
 }
 
 function disposePort(jobId) {
-  const port = nativePorts.get(jobId);
-  if (!port) return;
   nativePorts.delete(jobId);
-  try { port.disconnect(); } catch (_) {}
 }
 
 async function finishJob(jobId, patch) {
@@ -428,26 +473,54 @@ async function promoteQueued() {
   }
 }
 
-function connectHost(jobId) {
+function getSharedHostPort() {
+  if (sharedHostPort) return sharedHostPort;
   const port = chrome.runtime.connectNative(HOST);
-  nativePorts.set(jobId, port);
+  sharedHostPort = port;
 
   port.onMessage.addListener(msg => {
     if (!msg) return;
-    onNativeEvent(Object.assign({ jobId }, msg)).catch(() => {});
+    if (msg.jobId && pendingRpc.has(msg.jobId)) {
+      const rpc = pendingRpc.get(msg.jobId);
+      pendingRpc.delete(msg.jobId);
+      rpc.resolve(msg);
+      return;
+    }
+    if (!msg.jobId && msg.engine && pendingRpc.has('__ping__')) {
+      const rpc = pendingRpc.get('__ping__');
+      pendingRpc.delete('__ping__');
+      rpc.resolve(msg);
+      return;
+    }
+    if (msg.jobId) {
+      onNativeEvent(msg).catch(() => {});
+    }
   });
 
   port.onDisconnect.addListener(() => {
     const err = chrome.runtime.lastError;
     const detail = (err && err.message) || 'Native Host bağlantısı kesildi.';
-    nativePorts.delete(jobId);
+    if (sharedHostPort === port) sharedHostPort = null;
+    for (const [key, rpc] of pendingRpc.entries()) {
+      pendingRpc.delete(key);
+      rpc.reject(new Error(detail));
+    }
+    nativePorts.clear();
     getJobs().then(jobs => {
-      const job = jobs[jobId];
-      if (!job || job.state === 'done' || job.state === 'failed') return;
-      finishJob(jobId, { ok: false, status: 'Bağlantı kesildi', error: detail });
+      for (const job of Object.values(jobs)) {
+        if (job.state === 'running' || job.state === 'downloading') {
+          finishJob(job.jobId, { ok: false, status: 'Bağlantı kesildi', error: detail });
+        }
+      }
     }).catch(() => {});
   });
 
+  return port;
+}
+
+function connectHost(jobId) {
+  const port = getSharedHostPort();
+  nativePorts.set(jobId, port);
   return port;
 }
 
@@ -476,8 +549,17 @@ async function startNativeJob(job) {
     if (referer) payload.referer = referer;
     if (origin) payload.origin = origin;
     if (job.suggestedFilename) payload.suggestedFilename = job.suggestedFilename;
-    if (!isYoutubeUrl(job.url) && typeof navigator !== 'undefined' && navigator.userAgent) {
+    if (typeof navigator !== 'undefined' && navigator.userAgent) {
       payload.userAgent = navigator.userAgent;
+    }
+    const cookieHeader = await getCookieHeaderForUrl(job.url);
+    if (cookieHeader) payload.cookie = cookieHeader;
+    if (isYoutubeUrl(job.url) && job.tabId !== null && job.tabId !== undefined) {
+      const direct = ytDirectStreams.get(job.tabId);
+      if (direct && Date.now() - direct.updatedAt < YT_DIRECT_TTL_MS) {
+        if (direct.videoUrl) payload.directVideoUrl = direct.videoUrl;
+        if (direct.audioUrl) payload.directAudioUrl = direct.audioUrl;
+      }
     }
     port.postMessage(payload);
   } catch (e) {
@@ -677,34 +759,25 @@ function shellNative(op, filePath) {
 function checkNativeHost() {
   return new Promise(resolve => {
     let settled = false;
-    let port = null;
     const finish = res => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { if (port) port.disconnect(); } catch (_) {}
+      pendingRpc.delete('__ping__');
       resolve(res);
     };
     const timer = setTimeout(() => finish({ ok: false, error: 'Native Host yanıt vermedi.' }), 2500);
-    try {
-      port = chrome.runtime.connectNative(HOST);
-    } catch (e) {
-      finish({ ok: false, error: (e && e.message) || 'Native Host başlatılamadı.' });
-      return;
-    }
-    port.onMessage.addListener(msg => {
-      finish({
+    pendingRpc.set('__ping__', {
+      resolve: msg => finish({
         ok: true,
         version: msg && msg.version ? String(msg.version) : '',
         engine: msg && msg.engine ? String(msg.engine) : '',
         capabilities: Array.isArray(msg && msg.capabilities) ? msg.capabilities : []
-      });
-    });
-    port.onDisconnect.addListener(() => {
-      const err = chrome.runtime.lastError;
-      finish({ ok: false, error: (err && err.message) || 'Native Host kurulu değil.' });
+      }),
+      reject: err => finish({ ok: false, error: (err && err.message) || 'Native Host kurulu değil.' })
     });
     try {
+      const port = getSharedHostPort();
       port.postMessage({ action: 'ping' });
     } catch (e) {
       finish({ ok: false, error: (e && e.message) || 'Native Host bağlantısı kurulamadı.' });
@@ -972,6 +1045,7 @@ if (chrome.webRequest) {
     const listener = d => {
       if (d.tabId < 0) return;
       recordHeaders(d.url, d.requestHeaders);
+      recordYtDirectStream(d.tabId, d.url);
     };
     const filter = { urls: ['http://*/*', 'https://*/*'] };
     try {
@@ -1016,6 +1090,7 @@ if (chrome.tabs) {
     chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       if (tabId < 0 || !changeInfo.url) return;
       withMediaLock(async () => {
+        ytDirectStreams.delete(tabId);
         const map = await getTabMediaMap();
         const prev = map[String(tabId)];
         let sameDoc = false;
@@ -1043,6 +1118,7 @@ if (chrome.tabs) {
 
   if (chrome.tabs.onRemoved) {
     chrome.tabs.onRemoved.addListener(tabId => {
+      ytDirectStreams.delete(tabId);
       clearTabMediaEntry(tabId, null).catch(() => {});
     });
   }

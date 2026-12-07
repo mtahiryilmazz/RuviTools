@@ -152,6 +152,12 @@ struct IncomingMessage {
     origin: String,
     #[serde(default, rename = "userAgent")]
     user_agent: String,
+    #[serde(default)]
+    cookie: String,
+    #[serde(default, rename = "directVideoUrl")]
+    direct_video_url: String,
+    #[serde(default, rename = "directAudioUrl")]
+    direct_audio_url: String,
     #[serde(default, rename = "suggestedFilename")]
     suggested_filename: String,
     #[serde(default, rename = "sourceKind")]
@@ -453,7 +459,56 @@ fn build_forward_headers(
     if let Some(ref ua_val) = ua {
         headers.push(("User-Agent".to_string(), ua_val.clone()));
     }
+    let is_https = msg
+        .url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if (is_https || allow_local_test_url)
+        && let Some(cookie_val) = sanitize_header_value(&msg.cookie, 16_384)
+    {
+        headers.push(("Cookie".to_string(), cookie_val));
+    }
     (headers, ua)
+}
+
+fn is_allowed_direct_stream_url(url: &str, allow_local_test_url: bool) -> bool {
+    if !is_allowed_request_url(url, allow_local_test_url) {
+        return false;
+    }
+    let Some(after_scheme) = url
+        .strip_prefix("https://")
+        .or_else(|| allow_local_test_url.then(|| url.strip_prefix("http://")).flatten())
+    else {
+        return false;
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if url.starts_with("https://") && (host.ends_with(".googlevideo.com") || host == "googlevideo.com")
+    {
+        return true;
+    }
+    allow_local_test_url && (host == "127.0.0.1" || host == "localhost")
+}
+
+fn build_youtube_direct_headers(msg: &IncomingMessage) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("Origin".to_string(), "https://www.youtube.com".to_string()),
+        (
+            "Referer".to_string(),
+            "https://www.youtube.com/".to_string(),
+        ),
+    ];
+    if let Some(ua) = sanitize_header_value(&msg.user_agent, 1024) {
+        headers.push(("User-Agent".to_string(), ua));
+    }
+    if let Some(cookie) = sanitize_header_value(&msg.cookie, 16_384) {
+        headers.push(("Cookie".to_string(), cookie));
+    }
+    headers
 }
 
 fn resolve_effective_title(
@@ -1655,22 +1710,61 @@ async fn execute_download_pipeline<W: Write + Send + 'static>(
         None
     };
 
-    let outcome = match execute_download_with_control(
-        &ruvid_cfg,
-        dl_job,
-        false,
-        Some(progress_cb),
-        Some(stage_cb),
-        Some(cancel.clone()),
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            if let Some(t) = thumb_task {
-                t.abort();
-            }
-            if cancel.is_cancelled() || matches!(e, ruvid::RuviError::Cancelled(_)) {
+    let mut hybrid_outcome = None;
+    if is_yt_url && is_audio && is_allowed_direct_stream_url(&msg.direct_audio_url, cfg.allow_local_test_url) {
+        send_non_terminal_message(
+            out,
+            terminal_emitted,
+            &json!({
+                "jobId": job_id,
+                "percent": 12,
+                "status": "Tarayıcı ses akışı doğrudan indiriliyor (0ms hibrit yol)...",
+                "stage": "hybrid",
+                "stageDetail": "Tarayıcı ses akışı doğrudan indiriliyor (0ms hibrit yol)",
+                "stageTimestamp": format_utc_timestamp()
+            }),
+        );
+        let direct_job = DownloadJob {
+            url: msg.direct_audio_url.clone(),
+            output_template: Some(job_staging.join("hybrid_audio.%(ext)s")),
+            format_spec: "best".to_string(),
+            jobs,
+            resume: false,
+            overwrite: true,
+            limit_rate: None,
+            retry_count: 1,
+            timeout_seconds: 25,
+            proxy: None,
+            headers: build_youtube_direct_headers(msg),
+            write_manifest: None,
+            to_stdout: false,
+            subtitles: false,
+            subtitles_lang: None,
+            sub_format: "vtt".to_string(),
+            auto_subs: false,
+            audio_lang: None,
+            split_chapters: false,
+            clip: None,
+            start_time: None,
+            end_time: None,
+            duration_seconds: None,
+            allow_private_net: cfg.allow_private_net,
+        };
+        match execute_download_with_control(
+            &ruvid_cfg,
+            direct_job,
+            false,
+            Some(progress_cb.clone()),
+            Some(stage_cb.clone()),
+            Some(cancel.clone()),
+        )
+        .await
+        {
+            Ok(o) => hybrid_outcome = Some(o),
+            Err(e) if cancel.is_cancelled() || matches!(e, ruvid::RuviError::Cancelled(_)) => {
+                if let Some(t) = thumb_task {
+                    t.abort();
+                }
                 return Err(JobFailure {
                     status: "İptal edildi".to_string(),
                     error: "Kullanıcı iptal etti.".to_string(),
@@ -1678,12 +1772,199 @@ async fn execute_download_pipeline<W: Write + Send + 'static>(
                     partial_dest: None,
                 });
             }
-            return Err(JobFailure {
-                status: "İndirme başarısız".to_string(),
-                error: redact_query_secrets(&e.to_string()),
-                stage: "error",
-                partial_dest: None,
-            });
+            Err(_) => {
+                send_non_terminal_message(
+                    out,
+                    terminal_emitted,
+                    &json!({
+                        "jobId": job_id,
+                        "percent": 12,
+                        "status": "Tarayıcı hızlı yolu başarısız, Innertube motoruna geçiliyor...",
+                        "stage": "fallback",
+                        "stageDetail": "Tarayıcı hızlı yolu başarısız, Innertube motoruna geçiliyor",
+                        "stageTimestamp": format_utc_timestamp()
+                    }),
+                );
+            }
+        }
+    } else if is_yt_url
+        && !is_audio
+        && is_allowed_direct_stream_url(&msg.direct_video_url, cfg.allow_local_test_url)
+        && is_allowed_direct_stream_url(&msg.direct_audio_url, cfg.allow_local_test_url)
+    {
+        send_non_terminal_message(
+            out,
+            terminal_emitted,
+            &json!({
+                "jobId": job_id,
+                "percent": 12,
+                "status": "Tarayıcı video+ses akışı doğrudan indiriliyor (0ms hibrit yol)...",
+                "stage": "hybrid",
+                "stageDetail": "Tarayıcı video+ses akışı doğrudan indiriliyor (0ms hibrit yol)",
+                "stageTimestamp": format_utc_timestamp()
+            }),
+        );
+        let direct_headers = build_youtube_direct_headers(msg);
+        let v_job = DownloadJob {
+            url: msg.direct_video_url.clone(),
+            output_template: Some(job_staging.join("hybrid_video.%(ext)s")),
+            format_spec: "best".to_string(),
+            jobs,
+            resume: false,
+            overwrite: true,
+            limit_rate: None,
+            retry_count: 1,
+            timeout_seconds: 25,
+            proxy: None,
+            headers: direct_headers.clone(),
+            write_manifest: None,
+            to_stdout: false,
+            subtitles: false,
+            subtitles_lang: None,
+            sub_format: "vtt".to_string(),
+            auto_subs: false,
+            audio_lang: None,
+            split_chapters: false,
+            clip: None,
+            start_time: None,
+            end_time: None,
+            duration_seconds: None,
+            allow_private_net: cfg.allow_private_net,
+        };
+        let a_job = DownloadJob {
+            url: msg.direct_audio_url.clone(),
+            output_template: Some(job_staging.join("hybrid_audio.%(ext)s")),
+            format_spec: "best".to_string(),
+            jobs,
+            resume: false,
+            overwrite: true,
+            limit_rate: None,
+            retry_count: 1,
+            timeout_seconds: 25,
+            proxy: None,
+            headers: direct_headers,
+            write_manifest: None,
+            to_stdout: false,
+            subtitles: false,
+            subtitles_lang: None,
+            sub_format: "vtt".to_string(),
+            auto_subs: false,
+            audio_lang: None,
+            split_chapters: false,
+            clip: None,
+            start_time: None,
+            end_time: None,
+            duration_seconds: None,
+            allow_private_net: cfg.allow_private_net,
+        };
+        let dual_res = tokio::try_join!(
+            execute_download_with_control(
+                &ruvid_cfg,
+                v_job,
+                false,
+                Some(progress_cb.clone()),
+                Some(stage_cb.clone()),
+                Some(cancel.clone()),
+            ),
+            execute_download_with_control(
+                &ruvid_cfg,
+                a_job,
+                false,
+                None,
+                None,
+                Some(cancel.clone()),
+            )
+        );
+        match dual_res {
+            Ok((mut vo, ao)) => {
+                let merged_path = job_staging.join("hybrid_merged.mp4");
+                let backend = ruvic::backend::native::NativeMediaBackend::new();
+                let ruvic_cfg = ruvic::config::RuvicConfig::default();
+                let remux_req = RemuxRequest {
+                    input: PathBuf::from(&vo.output_path),
+                    secondary_input: Some(PathBuf::from(&ao.output_path)),
+                    output: merged_path.clone(),
+                    overwrite: true,
+                    video_stream: None,
+                    audio_stream: None,
+                };
+                if execute_remux(&backend, &ruvic_cfg, remux_req, false)
+                    .await
+                    .is_ok()
+                    && merged_path.is_file()
+                {
+                    let _ = std::fs::remove_file(&vo.output_path);
+                    let _ = std::fs::remove_file(&ao.output_path);
+                    vo.output_path = merged_path.to_string_lossy().into_owned();
+                    vo.bytes_downloaded += ao.bytes_downloaded;
+                    hybrid_outcome = Some(vo);
+                } else {
+                    let _ = std::fs::remove_file(&vo.output_path);
+                    let _ = std::fs::remove_file(&ao.output_path);
+                    let _ = std::fs::remove_file(&merged_path);
+                }
+            }
+            Err(e) if cancel.is_cancelled() || matches!(e, ruvid::RuviError::Cancelled(_)) => {
+                if let Some(t) = thumb_task {
+                    t.abort();
+                }
+                return Err(JobFailure {
+                    status: "İptal edildi".to_string(),
+                    error: "Kullanıcı iptal etti.".to_string(),
+                    stage: "cancelled",
+                    partial_dest: None,
+                });
+            }
+            Err(_) => {
+                send_non_terminal_message(
+                    out,
+                    terminal_emitted,
+                    &json!({
+                        "jobId": job_id,
+                        "percent": 12,
+                        "status": "Tarayıcı hızlı yolu başarısız, Innertube motoruna geçiliyor...",
+                        "stage": "fallback",
+                        "stageDetail": "Tarayıcı hızlı yolu başarısız, Innertube motoruna geçiliyor",
+                        "stageTimestamp": format_utc_timestamp()
+                    }),
+                );
+            }
+        }
+    }
+
+    let outcome = if let Some(ho) = hybrid_outcome {
+        ho
+    } else {
+        match execute_download_with_control(
+            &ruvid_cfg,
+            dl_job,
+            false,
+            Some(progress_cb),
+            Some(stage_cb),
+            Some(cancel.clone()),
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                if let Some(t) = thumb_task {
+                    t.abort();
+                }
+                if cancel.is_cancelled() || matches!(e, ruvid::RuviError::Cancelled(_)) {
+                    return Err(JobFailure {
+                        status: "İptal edildi".to_string(),
+                        error: "Kullanıcı iptal etti.".to_string(),
+                        stage: "cancelled",
+                        partial_dest: None,
+                    });
+                }
+                return Err(JobFailure {
+                    status: "İndirme başarısız".to_string(),
+                    error: redact_query_secrets(&e.to_string()),
+                    stage: "error",
+                    partial_dest: None,
+                });
+            }
         }
     };
 
@@ -4291,5 +4572,44 @@ mod format_spec_tests {
         assert_eq!(resolve_video_format_spec("itag-1|999p:avi"), "best");
         assert_eq!(resolve_video_format_spec("../evil"), "best");
         assert_eq!(quality_tag("OPUS", "original"), "Opus");
+    }
+}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use super::*;
+
+    #[test]
+    fn test_cookie_forwarding_https_only_and_direct_stream_allowlist() {
+        let mut msg = IncomingMessage::default();
+        msg.url = "https://cdn.example.com/video.mp4".to_string();
+        msg.cookie = "sid=abc123; theme=dark".to_string();
+        let (https_headers, _) = build_forward_headers(&msg, false);
+        assert!(
+            https_headers
+                .iter()
+                .any(|(k, v)| k == "Cookie" && v == "sid=abc123; theme=dark")
+        );
+
+        msg.url = "http://cdn.example.com/video.mp4".to_string();
+        let (http_headers, _) = build_forward_headers(&msg, false);
+        assert!(!http_headers.iter().any(|(k, _)| k == "Cookie"));
+
+        assert!(is_allowed_direct_stream_url(
+            "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140",
+            false
+        ));
+        assert!(!is_allowed_direct_stream_url(
+            "https://evil.example.com/videoplayback?itag=140",
+            false
+        ));
+        assert!(!is_allowed_direct_stream_url(
+            "http://127.0.0.1:8080/audio.m4a",
+            false
+        ));
+        assert!(is_allowed_direct_stream_url(
+            "http://127.0.0.1:8080/audio.m4a",
+            true
+        ));
     }
 }
