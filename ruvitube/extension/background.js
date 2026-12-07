@@ -554,11 +554,20 @@ async function startNativeJob(job) {
     }
     const cookieHeader = await getCookieHeaderForUrl(job.url);
     if (cookieHeader) payload.cookie = cookieHeader;
-    if (isYoutubeUrl(job.url) && job.tabId !== null && job.tabId !== undefined) {
-      const direct = ytDirectStreams.get(job.tabId);
-      if (direct && Date.now() - direct.updatedAt < YT_DIRECT_TTL_MS) {
-        if (direct.videoUrl) payload.directVideoUrl = direct.videoUrl;
-        if (direct.audioUrl) payload.directAudioUrl = direct.audioUrl;
+    if (isYoutubeUrl(job.url)) {
+      let targetTabId = job.tabId;
+      if ((targetTabId === null || targetTabId === undefined) && chrome.tabs && chrome.tabs.query) {
+        try {
+          const activeTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+          if (activeTabs && activeTabs[0]) targetTabId = activeTabs[0].id;
+        } catch (_) {}
+      }
+      if (targetTabId !== null && targetTabId !== undefined) {
+        const direct = ytDirectStreams.get(targetTabId);
+        if (direct && Date.now() - direct.updatedAt < YT_DIRECT_TTL_MS) {
+          if (direct.videoUrl) payload.directVideoUrl = direct.videoUrl;
+          if (direct.audioUrl) payload.directAudioUrl = direct.audioUrl;
+        }
       }
     }
     port.postMessage(payload);
